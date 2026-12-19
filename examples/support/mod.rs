@@ -221,6 +221,11 @@ impl Speech {
         }
     }
 
+    /// Whether the most recently completed 20 ms window was voiced.
+    pub const fn voiced_now(&self) -> bool {
+        self.run_windows > 0
+    }
+
     pub const fn qualified(&self) -> bool {
         self.voiced_windows >= 10 && self.longest_run >= 5
     }

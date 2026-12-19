@@ -108,7 +108,8 @@ class PeerEvents:
             if "client_event_id" in event and not isinstance(event["client_event_id"], str):
                 raise ValueError("malformed outer client event correlation")
             kind = event["type"]
-            if kind in {"error", "session.output_transcript.delta", "session.closed", "response.event"}:
+            if kind in {"error", "session.output_transcript.delta", "session.started",
+                        "session.closed", "session.instructions.appended", "response.event"}:
                 if not isinstance(event.get("event_id"), str):
                     raise ValueError("missing event identity")
             if kind == "error":
@@ -138,24 +139,29 @@ class PeerEvents:
                 if len(self.transcript) + len(event["delta"]) > 65536:
                     raise ValueError("probe transcript budget exceeded")
                 self.transcript += event["delta"]
-            elif kind == "session.closed":
+            elif kind in {"session.started", "session.closed"}:
                 session = event.get("session", {})
                 if (not isinstance(session, dict)
                         or not isinstance(session.get("id"), str)
+                        or not session["id"]
                         or not isinstance(session.get("model"), str)
                         or session.get("status") != "active"
-                        or not number(session.get("expires_at"))
-                        or not isinstance(event.get("usage"), dict)
-                        or not number(event["usage"].get("seconds"))
-                        or event.get("reason") not in {
-                            "close_requested", "expired", "content", "remote_hangup", "connection_lost"
-                        }):
-                    raise ValueError("malformed final usage")
-                self.closed = True
+                        or not number(session.get("expires_at"))):
+                    raise ValueError("malformed session snapshot")
+                if kind == "session.closed":
+                    if (not isinstance(event.get("usage"), dict)
+                            or not number(event["usage"].get("seconds"))
+                            or event["usage"]["seconds"] < 0
+                            or event.get("reason") not in {
+                                "close_requested", "expired", "content", "remote_hangup", "connection_lost"
+                            }):
+                        raise ValueError("malformed final usage")
+                    self.closed = True
             elif kind == "response.event":
                 nested = event.get("event")
                 if not isinstance(nested, dict) or not isinstance(nested.get("type"), str):
                     raise ValueError("malformed nested event")
+            return event
         except (ValueError, TypeError, OverflowError):
             self.fail("malformed data-channel event")
 

@@ -10,7 +10,7 @@ use std::{
 use super::{
     AudioFormat, ClientConfig, ClientEvent, Command, DelegationConfig, DelegationUpdate, Error,
     EventPermissions, Field, InitialRole, InitialTextType, NamedToolChoice, ResponsesOptions,
-    ResponsesUpdate, Result, ServerFrame, SessionConfig, ToolChoice, Voice,
+    ResponsesUpdate, Result, ServerFrame, SessionConfig, ToolChoice, Voice, WebRtcStartup,
 };
 
 /// Local safety limit, not a claim about the provider's maximum event size.
@@ -30,6 +30,28 @@ impl Default for Codec {
 }
 
 impl Codec {
+    /// Encode an Instant Connect server startup command for a pending sideband.
+    ///
+    /// # Errors
+    /// Rejects invalid WebRTC settings, premature history, or oversized frames.
+    pub fn encode_webrtc_startup(&self, event: &WebRtcStartup) -> Result<String> {
+        let text = self.encode_bounded(event)?;
+        event.validate()?;
+        Ok(text)
+    }
+
+    /// Decode a pending WebRTC sideband's startup command. Only the connection
+    /// driver can decide if a particular command is allowed at this point.
+    ///
+    /// # Errors
+    /// Rejects oversized frames, duplicate keys, extra fields or invalid settings.
+    pub fn decode_webrtc_startup(&self, text: &str) -> Result<WebRtcStartup> {
+        self.check_size(text)?;
+        let event: WebRtcStartup = decode_request(text)?;
+        event.validate()?;
+        Ok(event)
+    }
+
     /// Encode the fork-specific first `session.start` message.
     ///
     /// # Errors
@@ -85,7 +107,7 @@ impl Codec {
     /// This method validates JSON only; it does not authenticate deliveries.
     ///
     /// # Errors
-    /// Rejects oversized/duplicate-key JSON or malformed known incoming-call events.
+    /// Rejects oversized/duplicate-key JSON or malformed known transport events.
     pub fn decode_webhook(&self, text: &str) -> Result<super::IncomingWebhook> {
         self.check_size(text)?;
         let raw = serde_json::from_str::<UniqueValue>(text)?.0;
@@ -268,6 +290,57 @@ impl AudioFormat {
     }
 }
 
+fn validate_history(input: &[super::InitialItem]) -> Result<()> {
+    if input.len() > 128 {
+        return Err(Error::Invalid(
+            "startup history exceeds 128 messages".into(),
+        ));
+    }
+    for item in input {
+        if item.content.len() != 1 {
+            return Err(Error::Invalid(
+                "startup messages require exactly one text part".into(),
+            ));
+        }
+        let valid = match item.role {
+            InitialRole::Developer | InitialRole::User => {
+                matches!(
+                    item.content[0].text_type,
+                    None | Some(InitialTextType::InputText)
+                )
+            }
+            InitialRole::Assistant => {
+                matches!(
+                    item.content[0].text_type,
+                    None | Some(InitialTextType::Text | InitialTextType::OutputText)
+                )
+            }
+        };
+        if !valid {
+            return Err(Error::Invalid(
+                "startup text part does not match its role".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl WebRtcStartup {
+    /// # Errors
+    /// Rejects media format overrides, history during warmup or invalid input.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Warm { session } if session.input.is_some() => {
+                Err(Error::Invalid("omit input when warming a session".into()))
+            }
+            Self::Start { session } | Self::Warm { session } => session.validate_webrtc(),
+            Self::StartWarmed { session } => {
+                session.input.as_deref().map_or(Ok(()), validate_history)
+            }
+        }
+    }
+}
+
 impl SessionConfig {
     /// Validate constraints that do not require the provider tokenizer.
     ///
@@ -276,6 +349,9 @@ impl SessionConfig {
     pub fn validate(&self) -> Result<()> {
         if self.model.is_empty() {
             return Err(Error::Invalid("model is required".into()));
+        }
+        if let Field::Value(id) = &self.safety_identifier {
+            length(id, 0, 128)?;
         }
         if self.idle_timeout_s.is_some_and(|s| !(5..=60).contains(&s)) {
             return Err(Error::Invalid("idle_timeout_s must be 5 through 60".into()));
@@ -293,37 +369,7 @@ impl SessionConfig {
             client.validate()?;
         }
         if let Some(input) = &self.input {
-            if input.len() > 128 {
-                return Err(Error::Invalid(
-                    "startup history exceeds 128 messages".into(),
-                ));
-            }
-            for item in input {
-                if item.content.len() != 1 {
-                    return Err(Error::Invalid(
-                        "startup messages require exactly one text part".into(),
-                    ));
-                }
-                let valid = match item.role {
-                    InitialRole::Developer | InitialRole::User => {
-                        matches!(
-                            item.content[0].text_type,
-                            None | Some(InitialTextType::InputText)
-                        )
-                    }
-                    InitialRole::Assistant => {
-                        matches!(
-                            item.content[0].text_type,
-                            None | Some(InitialTextType::Text | InitialTextType::OutputText)
-                        )
-                    }
-                };
-                if !valid {
-                    return Err(Error::Invalid(
-                        "startup text part does not match its role".into(),
-                    ));
-                }
-            }
+            validate_history(input)?;
         }
         if let Field::Value(DelegationConfig::Responses { responses }) = &self.delegation {
             if responses.model.is_empty() {

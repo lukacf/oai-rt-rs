@@ -5,7 +5,7 @@ use std::fmt;
 use super::models::nonnull;
 use super::{
     AudioConfig, ClientConfig, DelegationConfig, Field, InitialItem, Nullable, SessionConfig,
-    SessionUpdate,
+    SessionUpdate, SpeechEagerness,
 };
 
 /// A client command and its optional correlation identifier.
@@ -92,6 +92,48 @@ impl Command {
     }
 }
 
+/// Startup commands exclusively for [`super::LiveClient::attach_pending`].
+/// For a ticket prepared with a session, wait for automatic startup instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type")]
+pub enum WebRtcStartup {
+    /// Start immediately, including any private instructions and history.
+    #[serde(rename = "session.start")]
+    Start { session: SessionConfig },
+    /// Prepare the model while loading history. Omit `input`, even if empty.
+    #[serde(rename = "session.warm")]
+    Warm { session: SessionConfig },
+    /// After `session.warmed`, supply only optional history and instructions.
+    #[serde(rename = "session.start")]
+    StartWarmed { session: super::WarmedSessionConfig },
+}
+
+impl<'de> Deserialize<'de> for WebRtcStartup {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // A direct start requires model. A start after warmup must omit it.
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        enum Wire {
+            #[serde(rename = "session.start")]
+            Start { session: Value },
+            #[serde(rename = "session.warm")]
+            Warm { session: Value },
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Warm { session } => {
+                serde_json::from_value(session).map(|session| Self::Warm { session })
+            }
+            Wire::Start { session } if session.get("model").is_none() => {
+                serde_json::from_value(session).map(|session| Self::StartWarmed { session })
+            }
+            Wire::Start { session } => {
+                serde_json::from_value(session).map(|session| Self::Start { session })
+            }
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 /// Snapshot status stays active, even inside the terminal `session.closed` event.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
@@ -99,7 +141,17 @@ pub struct SessionSnapshot {
     /// UNIX seconds, not session-relative milliseconds.
     pub expires_at: f64,
     pub model: String,
+    /// A stable, pseudonymous end-user ID, at most 128 characters.
+    #[serde(default, skip_serializing_if = "Field::is_absent")]
+    pub safety_identifier: Field<String>,
     pub status: SessionStatus,
+    /// Resolved reply timing. Older session snapshots can omit this field.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nonnull"
+    )]
+    pub speech_eagerness: Option<SpeechEagerness>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -248,6 +300,13 @@ pub struct Delegation {
         deserialize_with = "nonnull"
     )]
     pub response_id: Option<String>,
+    /// Number of sampled frames to expect in delegation video events, if supplied.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nonnull"
+    )]
+    pub video_frame_count: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +327,9 @@ pub enum DelegationTarget {
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(tag = "type")]
 pub enum ServerEvent {
+    /// The pending Instant Connect sideband can now finish server startup.
+    #[serde(rename = "session.warmed")]
+    Warmed { event_id: String },
     #[serde(rename = "session.started")]
     Started {
         event_id: String,
@@ -343,6 +405,19 @@ pub enum ServerEvent {
         event_id: String,
         offset_ms: f64,
         delegation: Delegation,
+    },
+    /// One fragment of a sampled image. Collect by delegation and frame, then
+    /// use [`super::decode_video_frame`] on the complete group.
+    #[serde(rename = "session.delegation.video.delta")]
+    DelegationVideoDelta {
+        event_id: String,
+        delegation_id: String,
+        frame_index: u32,
+        offset_ms: u64,
+        mime_type: super::VideoMimeType,
+        chunk_index: u32,
+        chunk_count: u32,
+        delta: String,
     },
     #[serde(rename = "response.event")]
     Response {
@@ -457,6 +532,18 @@ impl<'de> Deserialize<'de> for ServerFrame {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Value::deserialize(deserializer)?;
         let event = serde_json::from_value(raw.clone()).map_err(serde::de::Error::custom)?;
+        if let ServerEvent::DelegationVideoDelta {
+            delegation_id,
+            chunk_index,
+            chunk_count,
+            delta,
+            ..
+        } = &event
+        {
+            if delegation_id.is_empty() || chunk_index >= chunk_count || delta.is_empty() {
+                return Err(serde::de::Error::custom("invalid delegation video chunk"));
+            }
+        }
         let client_event_id = raw
             .get("client_event_id")
             .map(|value| {

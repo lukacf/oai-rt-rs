@@ -84,13 +84,13 @@ async fn send(ws: &mut Peer, value: Value) {
 }
 
 fn snapshot() -> Value {
-    json!({"id":"live_test","model":"gpt-live-1.1","status":"active","expires_at":12345.5})
+    json!({"id":"live_test","model":"gpt-live-1.2","status":"active","expires_at":12345.5,"speech_eagerness":"medium"})
 }
 
 async fn started(ws: &mut Peer) {
     assert_eq!(
         recv(ws).await,
-        json!({"type":"session.start","session":{"model":"gpt-live-1.1"}})
+        json!({"type":"session.start","session":{"model":"gpt-live-1.2"}})
     );
     send(
         ws,
@@ -504,6 +504,7 @@ async fn immutable_modes_reject_locally_without_sending_a_command() {
             delegation: Field::Value(DelegationConfig::Responses {
                 responses: ResponsesConfig {
                     model: "gpt-5.5".into(),
+                    include_input_audio: None,
                     options: ResponsesOptions::default(),
                 },
             }),
@@ -581,6 +582,284 @@ async fn an_already_cancelled_queued_send_is_not_written() {
     let mut cancelled = Box::pin(sender.send(ClientEvent::new(Command::InputAudioMute)));
     assert!(futures::poll!(&mut cancelled).is_pending());
     drop(cancelled);
+    connection.close(WAIT, |_| Ok(())).await.unwrap();
+    peer.await.unwrap();
+}
+
+fn warm() -> WebRtcStartup {
+    WebRtcStartup::Warm {
+        session: SessionConfig {
+            speech_eagerness: Some(SpeechEagerness::High),
+            wake_policy: Some(WakePolicy::Speech {
+                vad_threshold: None,
+            }),
+            ..SessionConfig::default()
+        },
+    }
+}
+
+fn finish_warm() -> WebRtcStartup {
+    WebRtcStartup::StartWarmed {
+        session: WarmedSessionConfig {
+            input: Some(vec![]),
+            instructions: Field::Value("private history".into()),
+        },
+    }
+}
+
+#[tokio::test]
+async fn pending_webrtc_sideband_warms_once_then_starts_without_resending_model() {
+    let (release, allow_warm) = tokio::sync::oneshot::channel();
+    let (client, peer) = server(move |mut ws| async move {
+        assert_eq!(
+            recv(&mut ws).await,
+            json!({"type":"session.warm","session":{
+                "model":"gpt-live-1.2","speech_eagerness":"high","wake_policy":{"type":"speech"}
+            }})
+        );
+        allow_warm.await.unwrap();
+        send(
+            &mut ws,
+            json!({"type":"session.warmed","event_id":"warm","future":1}),
+        )
+        .await;
+        assert_eq!(
+            recv(&mut ws).await,
+            json!({"type":"session.start","session":{"input":[],"instructions":"private history"}})
+        );
+        send(
+            &mut ws,
+            json!({"type":"session.started","event_id":"start","session":snapshot()}),
+        )
+        .await;
+        assert_eq!(recv(&mut ws).await["type"], "session.close");
+        closed(&mut ws).await;
+    })
+    .await;
+    let mut connection = client.attach_pending("live_test").await.unwrap();
+    let sender = connection.sender();
+    assert_eq!(sender.role(), ConnectionRole::Sideband);
+    assert_eq!(sender.phase(), SessionPhase::Starting);
+    assert!(sender.send_startup(finish_warm()).await.is_err());
+    assert!(
+        sender
+            .send(ClientEvent::new(Command::InputAudioMute))
+            .await
+            .is_err()
+    );
+    let other = sender.clone();
+    let (a, b) = tokio::join!(sender.send_startup(warm()), other.send_startup(warm()));
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert!(sender.send_startup(finish_warm()).await.is_err());
+    assert!(
+        sender
+            .send_startup(WebRtcStartup::Start {
+                session: SessionConfig::default()
+            })
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    let event = connection.next_event().await.unwrap().unwrap();
+    assert!(matches!(event.event, ServerEvent::Warmed { .. }));
+    assert_eq!(event.raw["future"], 1);
+    assert_eq!(sender.phase(), SessionPhase::Starting);
+    assert!(
+        sender
+            .send(ClientEvent::new(Command::ResponseCreate))
+            .await
+            .is_err()
+    );
+    sender.send_startup(finish_warm()).await.unwrap();
+    let started = connection.next_event().await.unwrap().unwrap();
+    assert!(matches!(started.event, ServerEvent::Started { .. }));
+    assert_eq!(sender.phase(), SessionPhase::Active);
+    assert!(sender.send_startup(finish_warm()).await.is_err());
+    assert!(sender.send_audio(&[0, 0]).await.is_err());
+    assert!(
+        sender
+            .send(ClientEvent::new(Command::ResponseCreate))
+            .await
+            .is_err()
+    );
+    connection.close(WAIT, |_| Ok(())).await.unwrap();
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_pending_start_accepts_history_and_keeps_sideband_identity_and_mode() {
+    let (client, peer) = server(|mut ws| async move {
+        assert_eq!(
+            recv(&mut ws).await,
+            json!({
+                "type": "session.start",
+                "session": {
+                    "model": "gpt-live-1.2",
+                    "input": [],
+                    "delegation": {
+                        "type": "responses",
+                        "responses": {"model": "gpt-6.3-astra", "include_input_audio": true}
+                    }
+                }
+            })
+        );
+        send(
+            &mut ws,
+            json!({"type": "session.started", "event_id": "start", "session": snapshot()}),
+        )
+        .await;
+        assert_eq!(recv(&mut ws).await["type"], "response.create");
+        assert_eq!(recv(&mut ws).await["type"], "session.close");
+        closed(&mut ws).await;
+    })
+    .await;
+    let mut connection = client.attach_pending("live_test").await.unwrap();
+    let sender = connection.sender();
+    sender
+        .send_startup(WebRtcStartup::Start {
+            session: SessionConfig {
+                input: Some(vec![]),
+                delegation: Field::Value(DelegationConfig::Responses {
+                    responses: ResponsesConfig {
+                        model: "gpt-6.3-astra".into(),
+                        include_input_audio: Some(true),
+                        options: ResponsesOptions::default(),
+                    },
+                }),
+                ..SessionConfig::default()
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        connection.next_event().await.unwrap().unwrap().event,
+        ServerEvent::Started { .. }
+    ));
+    assert!(sender.send_startup(warm()).await.is_err());
+    sender
+        .send(ClientEvent::new(Command::ResponseCreate))
+        .await
+        .unwrap();
+    connection.close(WAIT, |_| Ok(())).await.unwrap();
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn warm_and_direct_start_are_rejected_on_normal_primary_and_sideband() {
+    for primary in [true, false] {
+        let (client, peer) = server(move |mut ws| async move {
+            if primary {
+                started(&mut ws).await;
+            }
+            assert_eq!(recv(&mut ws).await["type"], "session.close");
+            closed(&mut ws).await;
+        })
+        .await;
+        let mut connection = if primary {
+            client.connect(SessionConfig::default()).await.unwrap()
+        } else {
+            client.attach("live_test").await.unwrap()
+        };
+        for event in [
+            warm(),
+            finish_warm(),
+            WebRtcStartup::Start {
+                session: SessionConfig::default(),
+            },
+        ] {
+            assert!(matches!(
+                connection.sender().send_startup(event).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+        connection.close(WAIT, |_| Ok(())).await.unwrap();
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pending_startup_does_not_accept_a_mismatched_warm_snapshot() {
+    let (client, peer) = server(|mut ws| async move {
+        assert_eq!(recv(&mut ws).await["type"], "session.warm");
+        send(
+            &mut ws,
+            json!({"type":"session.warmed","event_id":"warm","session":{"id":"another"}}),
+        )
+        .await;
+        assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+    })
+    .await;
+    let mut connection = client.attach_pending("live_test").await.unwrap();
+    let sender = connection.sender();
+    sender.send_startup(warm()).await.unwrap();
+    assert!(matches!(
+        connection.next_event().await,
+        Err(Error::SessionIdentityMismatch(_))
+    ));
+    assert!(matches!(
+        sender.send_startup(finish_warm()).await,
+        Err(Error::SessionIdentityMismatch(_))
+    ));
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn microphone_input_for_barge_in_continues_during_assistant_output() {
+    let (sent, output_sent) = tokio::sync::oneshot::channel();
+    let (client, peer) = server(move |mut ws| async move {
+        started(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"type": "session.output_audio.delta", "delta": "AAE="}),
+        )
+        .await;
+        // The sender must stay usable before the consumer drains output.
+        send(
+            &mut ws,
+            json!({
+                "type": "session.output_transcript.delta", "event_id": "count",
+                "start_ms": 0, "end_ms": 600, "delta": "one, two"
+            }),
+        )
+        .await;
+        sent.send(()).unwrap();
+        assert_eq!(
+            recv(&mut ws).await,
+            json!({"type": "session.input_audio.append", "audio": "AQI="})
+        );
+        send(
+            &mut ws,
+            json!({
+                "type": "session.input_transcript.delta", "event_id": "caller",
+                "start_ms": 400, "end_ms": 750, "delta": "stop"
+            }),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"type": "session.output_audio.delta", "delta": "AQE="}),
+        )
+        .await;
+        assert_eq!(recv(&mut ws).await["type"], "session.close");
+        closed(&mut ws).await;
+    })
+    .await;
+    let mut connection = client.connect(SessionConfig::default()).await.unwrap();
+    let sender = connection.sender();
+    output_sent.await.unwrap();
+    sender.send_audio(&[1, 2]).await.unwrap();
+    for kind in [
+        "session.started",
+        "session.output_audio.delta",
+        "session.output_transcript.delta",
+        "session.input_transcript.delta",
+        "session.output_audio.delta",
+    ] {
+        assert_eq!(
+            connection.next_event().await.unwrap().unwrap().raw["type"],
+            kind
+        );
+    }
     connection.close(WAIT, |_| Ok(())).await.unwrap();
     peer.await.unwrap();
 }

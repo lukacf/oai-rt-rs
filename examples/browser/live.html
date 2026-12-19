@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPT-Live 1.2 · Voice and video</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --bg: #eceae4; --paper: #f6f4ee; --ink: #1c1a17; --muted: #625e55;
+  --line: #d3cfc5; --accent: #b9410c; --mono: "JetBrains Mono", ui-monospace, monospace;
+  font: 15px/1.5 "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--ink); background: var(--bg);
+}
+* { box-sizing: border-box }
+body, p, h1, h2 { margin: 0 }
+header, .bar, .row, button, .badge { display: flex; align-items: center; gap: 12px }
+header, .bar { justify-content: space-between }
+header {
+  background: var(--paper); border-bottom: 1px solid; padding: 0 4vw; min-height: 56px;
+  font: 12px var(--mono);
+}
+a { color: inherit; text-underline-offset: 4px }
+.brand { font-weight: 600; letter-spacing: .13em; text-transform: uppercase }
+.brand::before, .badge::before { content: ""; width: 10px; height: 10px; background: currentColor }
+main { width: min(1120px, 92vw); margin: clamp(24px, 5vh, 60px) auto }
+.meta { font: 500 11px/1.5 var(--mono); letter-spacing: .1em; text-transform: uppercase }
+h1 { font-size: clamp(32px, 4vw, 48px); font-weight: 500; line-height: 1.15; letter-spacing: -.035em; margin: 8px 0 12px }
+h1 span, .accent { color: var(--accent) }
+.sub, .note { color: var(--muted) }
+.layout { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(300px, 1fr); margin: 30px 0 20px; border: 1px solid var(--ink) }
+.view, .captions { min-width: 0; background: var(--paper) }
+.view { border-right: 1px solid var(--ink) }
+.bar { padding: 16px 20px; min-height: 53px; border-bottom: 1px solid var(--line) }
+.badge { gap: 8px; color: var(--muted) }
+.badge::before { width: 7px; height: 7px; border-radius: 50% }
+.badge[data-active=true] { color: #236239 }
+.preview { position: relative; display: grid; place-items: center; aspect-ratio: 16 / 9; background: #23221f; color: var(--paper) }
+.preview::after {
+  content: ""; position: absolute; inset: 20px; pointer-events: none;
+  background: linear-gradient(#ffffff60,#ffffff60) top left, linear-gradient(#ffffff60,#ffffff60) top right,
+              linear-gradient(#ffffff60,#ffffff60) bottom left, linear-gradient(#ffffff60,#ffffff60) bottom right;
+  background-size: 15px 1px; background-repeat: no-repeat;
+  border-inline: 1px solid #ffffff60; clip-path: polygon(0 0,100% 0,100% 15px,0 15px,0 calc(100% - 15px),100% calc(100% - 15px),100% 100%,0 100%);
+}
+video { position: absolute; width: 100%; height: 100%; object-fit: contain; transform: scaleX(-1) }
+#placeholder { text-align: center; color: #ddd9d2 }
+#placeholder svg { display: block; margin: 0 auto 12px }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; padding: 18px 20px; border-top: 1px solid var(--line) }
+button, select { font: inherit; min-height: 42px; border: 1px solid var(--ink); background: transparent; padding: 0 16px; color: inherit; cursor: pointer }
+button { justify-content: center; font-weight: 500; font-size: 14px }
+button:enabled:hover, select:enabled:hover { background: #e6e2d9 }
+button:disabled, select:disabled { opacity: .48; cursor: default }
+button.primary { background: var(--ink); color: white; margin-right: auto }
+button.primary:enabled:hover { background: #44413b }
+button.end { background: var(--accent); border-color: var(--accent) }
+button.end:enabled:hover { background: #923308 }
+[hidden] { display: none !important }
+.captions { display: flex; flex-direction: column }
+.speaker { display: flex; flex-direction: column; padding: 20px; flex: 1; min-height: 0 }
+.speaker + .speaker { border-top: 1px solid var(--line) }
+.speaker p { flex: 1 1 0; height: 0; margin-top: 12px; font-size: 17px; line-height: 1.55; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap }
+.speaker p:empty::after { content: attr(data-empty); color: #777166; font-size: 15px }
+.settings { display: flex; align-items: center; justify-content: space-between; gap: 20px }
+select { padding: 0 8px; font-size: 14px; background: var(--paper) }
+#status { font-size: 15px }
+.note { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 16px; font-size: 13px }
+:focus-visible { outline: 3px solid #cc5826; outline-offset: 3px }
+@media (max-width: 800px) {
+  .layout { grid-template-columns: 1fr; margin-top: 20px }
+  .view { border-right: none; border-bottom: 1px solid }
+  .speaker { min-height: 136px }
+  .settings { flex-direction: column; align-items: start; gap: 12px }
+  .controls, .bar, .speaker { padding: 12px }
+  .controls { gap: 8px }
+  button { padding: 0 11px }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand row">oai-rt-rs</div>
+  <a href="/">All examples</a>
+</header>
+<main>
+  <p class="meta accent">WebRTC · Instant Connect</p>
+  <h1>Talk to <span>GPT-Live 1.2</span></h1>
+  <p class="sub">Start with voice. Interrupt at any time or share your camera to ask about what you see.</p>
+  <div class="layout">
+    <section class="view" aria-label="Call controls and camera preview">
+      <div class="bar meta">
+        <span class="badge" id="mic">Mic off</span>
+        <span class="badge" id="cam">Camera off</span>
+      </div>
+      <div class="preview">
+        <video id="local" autoplay playsinline muted hidden aria-label="Your camera"></video>
+        <div id="placeholder">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 3l18 18M6 6H4a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2M10 6h4a2 2 0 0 1 2 2v4m0-2 6-4v12l-2-1.3"/>
+          </svg>
+          Camera preview
+        </div>
+      </div>
+      <div class="controls">
+        <button id="action" class="primary">Prepare call</button>
+        <button id="cancel" hidden>Cancel</button>
+        <button id="play" hidden>Play audio</button>
+        <button id="camera" disabled>Share camera</button>
+      </div>
+      <audio id="remote" autoplay></audio>
+    </section>
+    <section class="captions" aria-label="Live transcript">
+      <h2 class="bar meta">Live transcript</h2>
+      <div class="speaker">
+        <h2 class="meta">You</h2>
+        <p id="input" tabindex="0" data-empty="Your words will appear here."></p>
+      </div>
+      <div class="speaker">
+        <h2 class="meta accent">GPT-Live</h2>
+        <p id="output" tabindex="0" data-empty="Replies will appear here."></p>
+      </div>
+    </section>
+  </div>
+  <div class="settings">
+    <p id="status" role="status">Preparing a call leaves your microphone and camera off.</p>
+    <label class="row"><span class="meta">Reply timing</span>
+      <select id="timing">
+        <option value="low">More time to finish</option>
+        <option value="medium" selected>Balanced</option>
+        <option value="high">Earlier replies</option>
+      </select>
+    </label>
+  </div>
+  <p class="note">Starting a call uses billable API time. Audio and shared video go to OpenAI. Stopping the camera keeps earlier images in the conversation.</p>
+</main>
+<script type="module" src="/browser/live.js"></script>
+</body>
+</html>

@@ -282,3 +282,100 @@ fn response_event_permissions_require_a_nested_selector_in_both_directions() {
     }});
     codec.decode_client(&valid.to_string()).unwrap();
 }
+
+#[test]
+fn pending_startup_has_its_own_bounds_and_history_rules() {
+    let codec = Codec::default();
+    let warm = WebRtcStartup::Warm {
+        session: SessionConfig {
+            input: Some(vec![]),
+            ..SessionConfig::default()
+        },
+    };
+    assert!(codec.encode_webrtc_startup(&warm).is_err());
+    let config = SessionConfig {
+        audio: Some(AudioConfig {
+            format: Some(AudioFormat::default()),
+            output: None,
+        }),
+        ..SessionConfig::default()
+    };
+    for event in [
+        WebRtcStartup::Warm {
+            session: config.clone(),
+        },
+        WebRtcStartup::Start { session: config },
+    ] {
+        assert!(codec.encode_webrtc_startup(&event).is_err());
+    }
+    let invalid = WebRtcStartup::StartWarmed {
+        session: WarmedSessionConfig {
+            input: Some(serde_json::from_value(json!([{"role":"user","content":[]}])).unwrap()),
+            ..WarmedSessionConfig::default()
+        },
+    };
+    assert!(codec.encode_webrtc_startup(&invalid).is_err());
+    assert!(
+        serde_json::from_value::<WarmedSessionConfig>(json!({"model":"gpt-live-1.2"})).is_err()
+    );
+    let event = WebRtcStartup::StartWarmed {
+        session: WarmedSessionConfig::default(),
+    };
+    let wire = codec.encode_webrtc_startup(&event).unwrap();
+    assert_eq!(wire, r#"{"type":"session.start","session":{}}"#);
+    assert!(
+        Codec {
+            max_event_bytes: wire.len() - 1
+        }
+        .encode_webrtc_startup(&event)
+        .is_err()
+    );
+    assert!(codec.decode_client(&wire).is_err());
+    assert!(codec.decode_server(r#"{"type":"session.warmed"}"#).is_err());
+}
+
+#[test]
+fn pending_startup_round_trips_both_start_shapes_and_strictly_checks_input() {
+    let codec = Codec::default();
+    for event in [
+        WebRtcStartup::Warm {
+            session: SessionConfig::default(),
+        },
+        WebRtcStartup::Start {
+            session: SessionConfig {
+                idle_timeout_s: Some(12),
+                ..SessionConfig::default()
+            },
+        },
+        WebRtcStartup::StartWarmed {
+            session: WarmedSessionConfig {
+                instructions: Field::Value("private".into()),
+                input: Some(vec![]),
+            },
+        },
+    ] {
+        let wire = codec.encode_webrtc_startup(&event).unwrap();
+        assert_eq!(codec.decode_webrtc_startup(&wire).unwrap(), event);
+        assert!(
+            Codec {
+                max_event_bytes: wire.len() - 1
+            }
+            .decode_webrtc_startup(&wire)
+            .is_err()
+        );
+    }
+    for wire in [
+        r#"{"type":"session.warm","session":{}}"#,
+        r#"{"type":"session.warm","session":{"model":"a","input":[]}}"#,
+        r#"{"type":"session.start","session":{"input":null}}"#,
+        r#"{"type":"session.start","session":{"input":[{"role":"user","content":[]}]}}"#,
+        r#"{"type":"session.start","session":{"speech_eagerness":"low"}}"#,
+        r#"{"type":"session.start","session":{"model":"a","model":"b"}}"#,
+        r#"{"type":"session.start","session":{"model":"a","audio":{"format":{"type":"audio/pcm","rate":24000}}}}"#,
+        r#"{"type":"session.start","session":{"model":"a","video":{}}}"#,
+        r#"{"type":"session.start","session":{"instructions":null},"extra":1}"#,
+        r#"{"type":"session.close","session":{}}"#,
+    ] {
+        assert!(codec.decode_webrtc_startup(wire).is_err());
+    }
+}

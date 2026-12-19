@@ -4,8 +4,20 @@ use std::fmt;
 
 /// Original public Live model for applications that pin its behavior.
 pub const GPT_LIVE_1: &str = "gpt-live-1";
-/// Default full-duplex model for the public Live API.
+/// Previous full-duplex model for applications that pin its behavior.
 pub const GPT_LIVE_1_1: &str = "gpt-live-1.1";
+/// Default Live model. Accepts optional H.264 video alongside WebRTC audio.
+pub const GPT_LIVE_1_2: &str = "gpt-live-1.2";
+
+/// How readily the assistant starts a reply during a pause, fixed at startup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeechEagerness {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
 
 /// A nullable optional field. Unlike `Option`, omission and explicit JSON null
 /// remain distinct, including in sparse updates.
@@ -72,6 +84,9 @@ pub struct Nullable<T>(pub Option<T>);
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub model: String,
+    /// A stable, pseudonymous end-user ID, at most 128 characters.
+    #[serde(default, skip_serializing_if = "Field::is_absent")]
+    pub safety_identifier: Field<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -94,6 +109,13 @@ pub struct SessionConfig {
     pub input: Option<Vec<InitialItem>>,
     #[serde(default, skip_serializing_if = "Field::is_absent")]
     pub instructions: Field<String>,
+    /// Omit to use the provider default (`medium`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nonnull"
+    )]
+    pub speech_eagerness: Option<SpeechEagerness>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -120,17 +142,33 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            model: GPT_LIVE_1_1.into(),
+            model: GPT_LIVE_1_2.into(),
+            safety_identifier: Field::Absent,
             audio: None,
             client: None,
             delegation: Field::Absent,
             input: None,
             instructions: Field::Absent,
+            speech_eagerness: None,
             store: None,
             wake_policy: None,
             idle_timeout_s: None,
         }
     }
+}
+
+/// The only fields allowed in `session.start` after `session.warmed`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmedSessionConfig {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nonnull"
+    )]
+    pub input: Option<Vec<InitialItem>>,
+    #[serde(default, skip_serializing_if = "Field::is_absent")]
+    pub instructions: Field<String>,
 }
 
 /// How a WebRTC session begins or resumes inference.
@@ -229,8 +267,10 @@ pub enum Voice {
 
 /// The names enumerated by the released Live schema (the default is `marin`).
 pub const VOICES: &[&str] = &[
+    "aabha",
     "alloy",
     "ash",
+    "bailin",
     "ballad",
     "beacon",
     "bossa",
@@ -249,24 +289,32 @@ pub const VOICES: &[&str] = &[
     "harema",
     "hornero",
     "juni",
+    "lino",
     "luciernaga",
     "marin",
     "meridian",
+    "nader",
     "nira",
     "noeul",
     "nuri",
+    "orkun",
     "pearl",
     "quartz",
     "ripple",
     "sage",
+    "sandeul",
+    "senda",
     "shida",
     "shimmer",
     "sillage",
     "stone",
+    "tanyang",
     "tempo",
     "verse",
     "vesper",
     "willow",
+    "yaz",
+    "yomna",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +432,14 @@ pub enum DelegationConfig {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponsesConfig {
     pub model: String,
+    /// Send up to 15 seconds of the latest caller turn alongside its transcript.
+    /// Requires an audio-capable backend. Startup only, off by default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nonnull"
+    )]
+    pub include_input_audio: Option<bool>,
     #[serde(flatten)]
     pub options: ResponsesOptions,
 }
@@ -555,6 +611,7 @@ macro_rules! redacted_debug {
 
 redacted_debug!(
     SessionConfig,
+    WarmedSessionConfig,
     InitialItem,
     InitialText,
     DelegationConfig,
