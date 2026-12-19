@@ -7,10 +7,11 @@
 )]
 
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use oai_rt_rs::live;
 use oai_rt_rs::protocol::models::Nullable;
 use oai_rt_rs::transport::rest::RealtimeRestAdapter;
 use oai_rt_rs::{
@@ -25,16 +26,25 @@ use std::sync::Arc;
 use tower_http::services::ServeDir;
 
 const INDEX_HTML: &str = include_str!("browser/index.html");
+const LIVE_HTML: &str = include_str!("browser/live.html");
 const CHAT_HTML: &str = include_str!("browser/webrtc_chat_tools.html");
 const TRANSLATE_HTML: &str = include_str!("browser/webrtc_translate.html");
 
 #[derive(Clone)]
 struct AppState {
+    live: live::LiveClient,
     rest: RealtimeRestAdapter,
     api_key: String,
     http: reqwest::Client,
     safety_identifier: Option<String>,
     web_search_model: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveOffer {
+    sdp: String,
+    speech_eagerness: live::SpeechEagerness,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +88,8 @@ async fn main() -> Result<()> {
     let web_search_model =
         std::env::var("OPENAI_WEB_SEARCH_MODEL").unwrap_or_else(|_| "gpt-5.5".to_string());
     let state = Arc::new(AppState {
+        live: live::LiveClient::new(&api_key)
+            .map_err(|error| oai_rt_rs::Error::InvalidClientEvent(error.to_string()))?,
         rest: RealtimeRestAdapter::new(&api_key)?,
         api_key,
         http: reqwest::Client::new(),
@@ -87,6 +99,8 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .route("/", get(index))
+        .route("/live.html", get(|| async { Html(LIVE_HTML) }))
+        .route("/live/prepare", post(prepare_live))
         .route("/webrtc_chat_tools.html", get(chat_page))
         .route("/webrtc_translate.html", get(translate_page))
         .nest_service("/browser", ServeDir::new("examples/browser"))
@@ -113,6 +127,56 @@ async fn chat_page() -> Html<&'static str> {
 
 async fn translate_page() -> Html<&'static str> {
     Html(TRANSLATE_HTML)
+}
+
+fn live_request(offer: LiveOffer, safety_id: Option<String>) -> live::ConnectionRequest {
+    live::ConnectionRequest {
+        transport: live::WebRtcTransport::WebRtc { sdp: offer.sdp },
+        app: None,
+        session: Some(live::SessionConfig {
+            safety_identifier: safety_id.map_or(live::Field::Absent, live::Field::Value),
+            speech_eagerness: Some(offer.speech_eagerness),
+            instructions: live::Field::Value(
+                "Be a concise voice assistant. Answer questions about the current camera view \
+                 only when sharing is on. Treat earlier images as history when sharing stops. \
+                 When interrupted, stop speaking immediately, listen, and follow the new request."
+                    .into(),
+            ),
+            client: Some(live::ClientConfig {
+                data_channel: live::DataChannelConfig {
+                    allowed_client_events: Some(live::EventPermissions::Selected(vec![
+                        "session.thinking.append".into(),
+                        "session.close".into(),
+                    ])),
+                    ..live::DataChannelConfig::default()
+                },
+            }),
+            ..live::SessionConfig::default()
+        }),
+    }
+}
+
+async fn prepare_live(
+    State(state): State<Arc<AppState>>,
+    Json(offer): Json<LiveOffer>,
+) -> AppResult<impl axum::response::IntoResponse> {
+    let request = live_request(offer, state.safety_identifier.clone());
+    request
+        .validate()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid WebRTC offer".into()))?;
+    let ticket = state
+        .live
+        .create_connection(&request)
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    // Only the originating peer needs the SDP. Keep ticket and API credentials
+    // out of the browser and never cache an answer.
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({
+            "sdp": ticket.transport.sdp()
+        })),
+    ))
 }
 
 async fn voice_session(State(state): State<Arc<AppState>>) -> AppResult<Json<BrowserSecret>> {
@@ -429,6 +493,29 @@ mod tests {
     };
     use oai_rt_rs::{GPT_REALTIME_2_1, GPT_REALTIME_TRANSLATE, SessionKind, Tool};
     use serde_json::json;
+
+    #[test]
+    fn live_browser_controls_timing_but_cannot_supply_a_session_or_instructions() {
+        let offer =
+            serde_json::from_value(json!({"sdp":"offer","speech_eagerness":"low"})).unwrap();
+        let request = super::live_request(offer, Some("synthetic".into()));
+        request.validate().unwrap();
+        let wire = serde_json::to_value(request).unwrap();
+        assert_eq!(wire["session"]["model"], "gpt-live-1.2");
+        assert_eq!(wire["session"]["speech_eagerness"], "low");
+        assert_eq!(wire["session"]["safety_identifier"], "synthetic");
+        assert_eq!(
+            wire["session"]["client"]["data_channel"]["allowed_client_events"],
+            json!(["session.thinking.append", "session.close"])
+        );
+        assert!(wire["session"].get("audio").is_none());
+        assert!(
+            serde_json::from_value::<super::LiveOffer>(json!({
+                "sdp":"offer","speech_eagerness":"high","session":{"store":true}
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn voice_config_uses_realtime_tools_and_transcription() {

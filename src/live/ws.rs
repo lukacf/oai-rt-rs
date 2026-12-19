@@ -26,7 +26,7 @@ use tokio_tungstenite::{
 use super::{
     AudioFormat, ClientEvent, Codec, Command, DelegationConfig, DelegationTarget, DelegationUpdate,
     Error, Field, ForkSessionConfig, ForkStartEvent, HttpBodyIssue, LiveClient, Result,
-    ServerEvent, ServerFrame, SessionConfig, SessionIdentityMismatch, decode_audio,
+    ServerEvent, ServerFrame, SessionConfig, SessionIdentityMismatch, WebRtcStartup, decode_audio,
     validate_audio_bytes,
 };
 
@@ -42,6 +42,17 @@ enum Startup {
         source_session_id: String,
     },
     Attached(String),
+    Pending(String),
+}
+
+/// Only an explicitly pending sideband can initiate a WebRTC session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartState {
+    Primary,
+    Pending,
+    Warming,
+    Warmed,
+    Sent,
 }
 
 type IdentityFailure = Arc<OnceLock<Arc<SessionIdentityMismatch>>>;
@@ -78,6 +89,9 @@ struct WriteRequest {
 
 enum CommandGuard {
     Start,
+    StartWebRtc(bool),
+    Warm(bool),
+    StartWarmed,
     Audio,
     Responses,
     Update(Option<bool>),
@@ -265,9 +279,9 @@ impl LiveClient {
         Ok(connection)
     }
 
-    /// Attach a trusted control/observation sideband. Attaching does not start a
-    /// new session or replay history. Audio input belongs on the primary media
-    /// transport, never this connection.
+    /// Attach a trusted control/observation sideband. The provider can replay
+    /// the last three seconds on attach. Deduplicate events with IDs. Audio
+    /// input belongs on the primary media transport, never this connection.
     ///
     /// # Errors
     /// Returns an error if the session identifier or authenticated handshake fails.
@@ -292,6 +306,20 @@ impl LiveClient {
             )
             .await?;
         Ok(self.spawn(socket, Startup::Attached(session_id.to_owned())))
+    }
+
+    /// Attach for server startup of an Instant Connect ticket prepared *without*
+    /// `session`. Pass the verified connected webhook's session ID, never a ticket
+    /// ID. Read errors and events concurrently with [`LiveSender::send_startup`].
+    /// Ordinary application commands wait until `session.started` is observed.
+    ///
+    /// # Errors
+    /// Returns identifier or authenticated handshake failures. Does not retry.
+    pub async fn attach_pending(&self, session_id: &str) -> Result<LiveConnection> {
+        let socket = self
+            .open_socket(&["live", "sessions", session_id, "attach"])
+            .await?;
+        Ok(self.spawn(socket, Startup::Pending(session_id.to_owned())))
     }
 
     async fn open_socket(&self, segments: &[&str]) -> Result<Socket> {
@@ -349,26 +377,45 @@ impl LiveClient {
     fn spawn(&self, socket: Socket, startup: Startup) -> LiveConnection {
         let mut session_id = None;
         let mut fork_source = None;
-        let (role, responses_mode, format, started_sent) = match startup {
+        let (role, responses_mode, format, start) = match startup {
             Startup::New {
                 format,
                 responses_mode,
-            } => (ConnectionRole::Primary, Some(responses_mode), format, false),
+            } => (
+                ConnectionRole::Primary,
+                Some(responses_mode),
+                format,
+                StartState::Primary,
+            ),
             Startup::Fork {
                 format,
                 source_session_id,
             } => {
                 fork_source = Some(source_session_id);
-                (ConnectionRole::Primary, None, format, true)
+                (ConnectionRole::Primary, None, format, StartState::Sent)
             }
             Startup::Attached(id) => {
                 session_id = Some(id);
-                (ConnectionRole::Sideband, None, AudioFormat::default(), true)
+                (
+                    ConnectionRole::Sideband,
+                    None,
+                    AudioFormat::default(),
+                    StartState::Sent,
+                )
+            }
+            Startup::Pending(id) => {
+                session_id = Some(id);
+                (
+                    ConnectionRole::Sideband,
+                    None,
+                    AudioFormat::default(),
+                    StartState::Pending,
+                )
             }
         };
         let (commands, requests) = mpsc::channel(self.options.command_capacity);
         let (events, incoming) = mpsc::channel(self.options.event_capacity);
-        let initial = if role == ConnectionRole::Primary {
+        let initial = if role == ConnectionRole::Primary || start == StartState::Pending {
             SessionPhase::Starting
         } else {
             SessionPhase::Active
@@ -379,7 +426,7 @@ impl LiveClient {
             role,
             responses_mode,
             phase: phase_tx.clone(),
-            started_sent,
+            start,
             session_id,
             fork_source,
             identity_failure: identity_failure.clone(),
@@ -548,6 +595,31 @@ impl LiveSender {
         self.send_prepared(text, guard).await
     }
 
+    /// Write one server startup command on an explicitly pending sideband.
+    /// Use either `Start`, or `Warm` followed by `StartWarmed` after the
+    /// `session.warmed` event. Both paths must receive `session.started` before
+    /// application commands. Completion here confirms only a transport write.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, the wrong role or sequence, repeated
+    /// startup, or unconfirmed delivery. Never automatically retries.
+    pub async fn send_startup(&self, event: WebRtcStartup) -> Result<()> {
+        let text = self.codec.encode_webrtc_startup(&event)?;
+        let responses = |session: &SessionConfig| {
+            matches!(
+                session.delegation,
+                Field::Value(DelegationConfig::Responses { .. })
+            )
+        };
+        let guard = match &event {
+            WebRtcStartup::Start { session } => CommandGuard::StartWebRtc(responses(session)),
+            WebRtcStartup::Warm { session } => CommandGuard::Warm(responses(session)),
+            WebRtcStartup::StartWarmed { .. } => CommandGuard::StartWarmed,
+        };
+        drop(event);
+        self.send_prepared(text, guard).await
+    }
+
     async fn send_prepared(&self, text: String, guard: CommandGuard) -> Result<()> {
         if let Some(failure) = self.identity_failure.get() {
             return Err(Error::SessionIdentityMismatch(failure.clone()));
@@ -702,7 +774,7 @@ struct DriverState {
     role: ConnectionRole,
     responses_mode: Option<bool>,
     phase: watch::Sender<SessionPhase>,
-    started_sent: bool,
+    start: StartState,
     session_id: Option<String>,
     fork_source: Option<String>,
     identity_failure: IdentityFailure,
@@ -720,10 +792,16 @@ impl DriverState {
         ) {
             return Err(Error::Closed);
         }
-        if matches!(command, CommandGuard::Start) {
-            if self.role != ConnectionRole::Primary || self.started_sent {
+        let required = match command {
+            CommandGuard::Start => Some(StartState::Primary),
+            CommandGuard::Warm(_) | CommandGuard::StartWebRtc(_) => Some(StartState::Pending),
+            CommandGuard::StartWarmed => Some(StartState::Warmed),
+            _ => None,
+        };
+        if let Some(required) = required {
+            if phase != SessionPhase::Starting || self.start != required {
                 return Err(Error::Invalid(
-                    "session.start is primary-only and once-only".into(),
+                    "unexpected startup command for this connection".into(),
                 ));
             }
         } else if phase == SessionPhase::Starting {
@@ -760,11 +838,20 @@ impl DriverState {
 
     fn prepare(&mut self, guard: &CommandGuard) -> Result<()> {
         self.validate(guard)?;
-        if matches!(guard, CommandGuard::Start) {
-            self.started_sent = true;
-        }
-        if matches!(guard, CommandGuard::Close) {
-            self.phase.send_replace(SessionPhase::Closing);
+        match guard {
+            CommandGuard::Start | CommandGuard::StartWarmed => self.start = StartState::Sent,
+            CommandGuard::StartWebRtc(responses) | CommandGuard::Warm(responses) => {
+                self.responses_mode = Some(*responses);
+                self.start = if matches!(guard, CommandGuard::Warm(_)) {
+                    StartState::Warming
+                } else {
+                    StartState::Sent
+                };
+            }
+            CommandGuard::Close => {
+                self.phase.send_replace(SessionPhase::Closing);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -775,7 +862,7 @@ impl DriverState {
         }
         if !matches!(
             raw["type"].as_str(),
-            Some("session.started" | "session.updated" | "session.closed")
+            Some("session.warmed" | "session.started" | "session.updated" | "session.closed")
         ) {
             return Ok(());
         }
@@ -787,7 +874,7 @@ impl DriverState {
         }
         if self.session_id.is_none()
             && can_bind
-            && self.started_sent
+            && self.start == StartState::Sent
             && !id.is_empty()
             && self.fork_source.as_deref() != Some(id)
         {
@@ -822,7 +909,11 @@ impl DriverState {
             }
         }
         match &frame.event {
+            ServerEvent::Warmed { .. } if self.start == StartState::Warming => {
+                self.start = StartState::Warmed;
+            }
             ServerEvent::Started { .. } if *self.phase.borrow() == SessionPhase::Starting => {
+                self.start = StartState::Sent;
                 self.phase.send_replace(SessionPhase::Active);
             }
             ServerEvent::Closed { .. } => {
@@ -1140,7 +1231,7 @@ mod framing_tests {
             role: ConnectionRole::Sideband,
             responses_mode: None,
             phase,
-            started_sent: true,
+            start: StartState::Sent,
             session_id: Some("s".into()),
             fork_source: None,
             identity_failure: IdentityFailure::default(),
@@ -1172,7 +1263,7 @@ mod framing_tests {
             role: ConnectionRole::Sideband,
             responses_mode: None,
             phase,
-            started_sent: true,
+            start: StartState::Sent,
             session_id: Some("bound".into()),
             fork_source: None,
             identity_failure: IdentityFailure::default(),

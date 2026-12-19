@@ -1,5 +1,6 @@
 use reqwest::{Response, header::CONTENT_TYPE};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 use std::fmt;
 
 use super::models::nonnull;
@@ -14,21 +15,96 @@ pub struct CreateRequest {
     pub transport: WebRtcTransport,
 }
 
-/// SDP signaling only; capture, ICE/DTLS, media tracks and playback belong to the peer.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// SDP signaling only. For camera input, negotiate audio and send-only H.264
+/// video together in the initial offer. The peer owns tracks and playback.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
 pub enum WebRtcTransport {
+    /// Standard in-band data channel.
     #[serde(rename = "webrtc")]
     WebRtc { sdp: String },
+    /// A pre-negotiated data channel. Use the same ID (0–65534) on the peer.
+    #[serde(rename = "webrtc")]
+    Negotiated { sdp: String, dcid: u16 },
+}
+
+impl<'de> Deserialize<'de> for WebRtcTransport {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        enum Transport {
+            #[serde(rename = "webrtc")]
+            WebRtc {
+                sdp: String,
+                #[serde(default, deserialize_with = "nonnull")]
+                dcid: Option<u16>,
+            },
+        }
+        let Transport::WebRtc { sdp, dcid } = Transport::deserialize(deserializer)?;
+        match dcid {
+            None => Ok(Self::WebRtc { sdp }),
+            Some(u16::MAX) => Err(serde::de::Error::custom("dcid must be 0 through 65534")),
+            Some(dcid) => Ok(Self::Negotiated { sdp, dcid }),
+        }
+    }
 }
 
 impl WebRtcTransport {
     #[must_use]
     pub fn sdp(&self) -> &str {
         match self {
-            Self::WebRtc { sdp } => sdp,
+            Self::WebRtc { sdp } | Self::Negotiated { sdp, .. } => sdp,
         }
     }
+
+    fn validate_offer(&self) -> Result<()> {
+        if self.sdp().trim().is_empty() {
+            return Err(Error::Invalid("SDP offer must not be empty".into()));
+        }
+        if matches!(self, Self::Negotiated { dcid: u16::MAX, .. }) {
+            return Err(Error::Invalid("dcid must be 0 through 65534".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Instant Connect preparation or refresh. Supply all settings on each request.
+/// Omit `session` only for server-initiated startup via the connected webhook.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionRequest {
+    pub transport: WebRtcTransport,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nonnull"
+    )]
+    pub session: Option<SessionConfig>,
+    /// Opaque application metadata echoed in `live.transport.connected`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nonnull"
+    )]
+    pub app: Option<Map<String, Value>>,
+}
+
+/// Prepared WebRTC answer. Keep the ID server-side for refresh. There is no
+/// session ID until the peer applies the answer and activates the connection.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionTicket {
+    pub id: String,
+    /// Unix time in seconds.
+    pub expires_at: u64,
+    pub transport: WebRtcTransport,
+}
+
+/// The HTTP status determines which peer connection and answer to retain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionRefresh {
+    /// HTTP 200. Only update the original ticket's expiry, in Unix seconds.
+    Refreshed { expires_at: u64 },
+    /// HTTP 201. Use this answer with the peer that made the refresh offer.
+    Replaced(ConnectionTicket),
 }
 
 /// Creation responses identify the session but are not `session.started` snapshots.
@@ -64,26 +140,42 @@ macro_rules! redacted_debug {
         }
     )+};
 }
-redacted_debug!(CreateRequest, CreateResponse, WebRtcTransport, ForkRequest);
+redacted_debug!(
+    CreateRequest,
+    CreateResponse,
+    WebRtcTransport,
+    ForkRequest,
+    ConnectionRequest,
+    ConnectionTicket
+);
 
 impl CreateRequest {
     /// # Errors
     /// Rejects invalid startup configuration, empty SDP, and media format overrides.
     pub fn validate(&self) -> Result<()> {
-        self.session.validate()?;
-        if self
-            .session
-            .audio
-            .as_ref()
-            .and_then(|audio| audio.format)
-            .is_some()
-        {
+        self.session.validate_webrtc()?;
+        self.transport.validate_offer()
+    }
+}
+
+impl ConnectionRequest {
+    /// # Errors
+    /// Rejects invalid WebRTC settings or an empty offer before any HTTP request.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(session) = &self.session {
+            session.validate_webrtc()?;
+        }
+        self.transport.validate_offer()
+    }
+}
+
+impl SessionConfig {
+    pub(super) fn validate_webrtc(&self) -> Result<()> {
+        self.validate()?;
+        if self.audio.as_ref().and_then(|audio| audio.format).is_some() {
             return Err(Error::Invalid(
                 "WebRTC negotiates media; omit audio.format".into(),
             ));
-        }
-        if self.transport.sdp().is_empty() {
-            return Err(Error::Invalid("SDP offer must not be empty".into()));
         }
         Ok(())
     }
@@ -161,9 +253,7 @@ impl LiveClient {
         if let Some(session) = &request.session {
             session.validate(ForkTransport::WebRtc)?;
         }
-        if request.transport.sdp().is_empty() {
-            return Err(Error::Invalid("SDP offer must not be empty".into()));
-        }
+        request.transport.validate_offer()?;
         let response = self
             .http
             .post(self.endpoint(&["live", "sessions", source_session_id, "fork"])?)
@@ -196,6 +286,75 @@ impl LiveClient {
             .await
             .map_err(|_| Error::AmbiguousWrite)?;
         self.json_response(response, 201).await
+    }
+
+    /// Prepare an Instant Connect ticket without starting a Live session.
+    /// Apply the answer to the original peer only when the caller wants to start.
+    ///
+    /// # Errors
+    /// Returns validation, HTTP, schema or ambiguous-delivery failures. Never retries.
+    pub async fn create_connection(&self, request: &ConnectionRequest) -> Result<ConnectionTicket> {
+        let response = self
+            .post_connection(&["live", "connections"], request)
+            .await?;
+        self.connection_ticket(response).await
+    }
+
+    /// Refresh an unused Instant Connect ticket. Resend all settings and an SDP
+    /// offer. A replacement ticket is bound to the peer that generated that offer.
+    ///
+    /// # Errors
+    /// Returns validation, HTTP, schema or ambiguous-delivery failures. Never retries.
+    pub async fn refresh_connection(
+        &self,
+        connection_id: &str,
+        request: &ConnectionRequest,
+    ) -> Result<ConnectionRefresh> {
+        #[derive(Deserialize)]
+        struct Renewal {
+            #[serde(default, deserialize_with = "nonnull")]
+            id: Option<String>,
+            expires_at: u64,
+        }
+
+        let response = self
+            .post_connection(&["live", "connections", connection_id], request)
+            .await?;
+        if response.status() == reqwest::StatusCode::OK {
+            let renewal: Renewal = self.json_response(response, 200).await?;
+            if renewal.id.is_some_and(|id| id != connection_id) {
+                return Err(Error::Invalid(
+                    "refreshed ticket ID changed without replacement".into(),
+                ));
+            }
+            return Ok(ConnectionRefresh::Refreshed {
+                expires_at: renewal.expires_at,
+            });
+        }
+        let ticket = self.connection_ticket(response).await?;
+        Ok(ConnectionRefresh::Replaced(ticket))
+    }
+
+    async fn post_connection(
+        &self,
+        segments: &[&str],
+        request: &ConnectionRequest,
+    ) -> Result<Response> {
+        request.validate()?;
+        self.http
+            .post(self.endpoint(segments)?)
+            .json(request)
+            .send()
+            .await
+            .map_err(|_| Error::AmbiguousWrite)
+    }
+
+    async fn connection_ticket(&self, response: Response) -> Result<ConnectionTicket> {
+        let ticket: ConnectionTicket = self.json_response(response, 201).await?;
+        if ticket.id.trim().is_empty() || ticket.transport.sdp().trim().is_empty() {
+            return Err(Error::Invalid("empty connection ID or SDP answer".into()));
+        }
+        Ok(ticket)
     }
 
     /// Stream stored session content (stereo WAV, input left/output right).

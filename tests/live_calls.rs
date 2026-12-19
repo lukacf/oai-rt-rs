@@ -6,7 +6,7 @@ fn sip_accept_type_is_not_a_primary_or_webrtc_session_field() {
     let accept = AcceptRequest {
         session: SipAcceptSession::new(SessionConfig::default()),
     };
-    let wire = json!({"session":{"type":"live","model":"gpt-live-1.1"}});
+    let wire = json!({"session":{"type":"live","model":"gpt-live-1.2"}});
     assert_eq!(serde_json::to_value(&accept).unwrap(), wire);
     decode_request::<AcceptRequest>(&wire.to_string())
         .unwrap()
@@ -124,4 +124,44 @@ fn backend_token_counts_use_provider_required_integers_not_float_timestamps() {
         serde_json::to_value(config).unwrap(),
         json!({"max_output_tokens":16})
     );
+}
+
+#[test]
+fn connected_webhook_preserves_app_metadata_and_only_accepts_webrtc() {
+    let codec = Codec::default();
+    let mut wire = json!({"id":"evt","object":"event","created_at":1_793_815_201,
+        "type":"live.transport.connected","data":{"type":"webrtc","session_id":"live_new",
+        "app":{"ref":"private-reference","nested":{"code":3}}},"future":true});
+    for has_app in [true, false] {
+        if !has_app {
+            wire["data"].as_object_mut().unwrap().remove("app");
+        }
+        let webhook = codec.decode_webhook(&wire.to_string()).unwrap();
+        assert_eq!(webhook.raw, wire);
+        let IncomingWebhookEvent::Connected { data, .. } = webhook.event else {
+            panic!("wrong event")
+        };
+        assert_eq!(data.session_id, "live_new");
+        assert_eq!(data.app.is_some(), has_app);
+        assert_eq!(serde_json::to_value(&data).unwrap(), wire["data"]);
+        assert!(!format!("{data:?}").contains("private-reference"));
+    }
+    for (field, invalid) in [
+        ("created_at", json!(1.5)),
+        ("object", json!("webhook")),
+        ("id", json!(null)),
+    ] {
+        let mut malformed = wire.clone();
+        malformed[field] = invalid;
+        assert!(codec.decode_webhook(&malformed.to_string()).is_err());
+    }
+    for data in [
+        json!({"type":"sip","session_id":"s"}),
+        json!({"type":"webrtc"}),
+        json!({"type":"webrtc","session_id":"s","app":null}),
+        json!({"type":"webrtc","session_id":"s","app":[]}),
+    ] {
+        wire["data"] = data;
+        assert!(codec.decode_webhook(&wire.to_string()).is_err());
+    }
 }

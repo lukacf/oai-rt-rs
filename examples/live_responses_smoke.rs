@@ -14,12 +14,13 @@ use std::{
 };
 use tokio::time::{Instant, timeout};
 
-fn config(diagnostic: bool) -> SessionConfig {
+fn config(diagnostic: bool, include_input_audio: bool) -> SessionConfig {
     SessionConfig {
         instructions: Field::Value("This is a synthetic echo test. The backend runs the echo check. Wait for its result. When it returns NATIVE_BLUE_SEVEN, say exactly 'The blue test passed.'".into()),
         delegation: Field::Value(DelegationConfig::Responses {
             responses: ResponsesConfig {
-                model: "gpt-5.5".into(),
+                model: if include_input_audio { "gpt-6.3-astra" } else { "gpt-5.5" }.into(),
+                include_input_audio: include_input_audio.then_some(true),
                 options: ResponsesOptions {
                     instructions: Field::Value("Call probe_echo with code NATIVE_BLUE_SEVEN. After receiving the function result, respond with exactly NATIVE_BLUE_SEVEN and no other text.".into()),
                     max_output_tokens: Field::Value(256),
@@ -612,7 +613,8 @@ async fn main() -> Result<()> {
     })?;
     let client = LiveClient::new(&key)?;
     let diagnostic = std::env::args().any(|arg| arg == "--update-during-handoff");
-    let mut connection = client.connect(config(diagnostic)).await?;
+    let include_audio = std::env::args().any(|arg| arg == "--include-input-audio");
+    let mut connection = client.connect(config(diagnostic, include_audio)).await?;
     let sender = connection.sender();
     let chunk_samples = if std::env::args().any(|arg| arg == "--100ms-audio") {
         2400
@@ -640,9 +642,18 @@ async fn main() -> Result<()> {
         Err(_) => return Err(Error::Transport("audio producer failed".into())),
     }
     let mut report = result?;
-    let ServerEvent::Closed { usage, .. } = close_result?.event else {
+    let ServerEvent::Closed { usage, session, .. } = close_result?.event else {
         return Err(Error::UnconfirmedClose);
     };
+    if include_audio {
+        let Field::Value(DelegationConfig::Responses { responses }) = session.delegation else {
+            return Err(Error::Invalid("missing Responses configuration".into()));
+        };
+        if responses.include_input_audio != Some(true) {
+            return Err(Error::Invalid("audio opt-in was not confirmed".into()));
+        }
+        report["include_input_audio"] = json!(true);
+    }
     report["final_seconds"] = json!(usage.seconds);
     println!("{report}");
     Ok(())
@@ -889,7 +900,7 @@ mod exercise_tests {
                 let (tcp, _) = listener.accept().await.unwrap();
                 mock_backend(accept_async(tcp).await.unwrap(), injected).await;
             });
-            let mut connection = client.connect(config(false)).await.unwrap();
+            let mut connection = client.connect(config(false, false)).await.unwrap();
             let result = timeout(Duration::from_secs(2), exercise(&mut connection, false))
                 .await
                 .unwrap();

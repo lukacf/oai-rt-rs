@@ -1,8 +1,10 @@
 # Public GPT-Live
 
 `oai_rt_rs::live` connects to the public Live API using your server-side API key.
-In crate 0.6.0, new sessions default to `gpt-live-1.1`, which improves
-multilingual pronunciation, accent consistency, and transcription. [GPT-Live-1.1 model card](https://developers.openai.com/api/docs/models/gpt-live-1.1)
+New sessions default to [GPT-Live 1.2](https://developers.openai.com/api/docs/models/gpt-live-1.2).
+Use a primary WebSocket for raw audio, or WebRTC for voice with optional H.264
+video. Instant Connect lets you exchange WebRTC signaling before anyone starts
+a call. Both transports support interruptions.
 
 ## Primary WebSocket
 
@@ -12,7 +14,9 @@ use oai_rt_rs::live::{ClientEvent, Command, Field, LiveClient, Nullable, Session
 # async fn example(key: &str) -> oai_rt_rs::live::Result<()> {
 let client = LiveClient::new(key)?;
 let mut connection = client.connect(SessionConfig {
-    instructions: Field::Value("Keep spoken answers short.".into()),
+    instructions: Field::Value(
+        "Keep spoken answers short. If interrupted, stop and listen.".into(),
+    ),
     ..SessionConfig::default()
 }).await?;
 
@@ -39,14 +43,14 @@ while let Some(frame) = connection.next_event().await? {
 The primary endpoint is `wss://api.openai.com/v1/live/sessions`.
 `LiveClient::connect` sends `session.start` with `session.model` in the
 request body, then waits for `session.started`. The same
-`SessionConfig::default()` selects `GPT_LIVE_1_1` for WebRTC creation and SIP
-acceptance. Set `model` to keep using GPT-Live-1 in new sessions.
+`SessionConfig::default()` selects `GPT_LIVE_1_2` for WebRTC creation and SIP
+acceptance. Pin `GPT_LIVE_1_1` or `GPT_LIVE_1` to keep using an earlier model.
 
 ```rust
-use oai_rt_rs::live::{GPT_LIVE_1, SessionConfig};
+use oai_rt_rs::live::{GPT_LIVE_1_1, SessionConfig};
 
 let config = SessionConfig {
-    model: GPT_LIVE_1.into(),
+    model: GPT_LIVE_1_1.into(),
     ..SessionConfig::default()
 };
 ```
@@ -55,9 +59,137 @@ Use `ClientOptions` for standard organization/project headers and explicit
 timeouts, event-size limits, and queue bounds. API keys stay on trusted servers.
 Redirects are disabled. The client never retries a request automatically.
 
-## WebRTC, sideband, forks, and calls
+## WebRTC voice and video
 
-For browser/native peers, POST SDP signaling through the trusted Rust backend:
+Run `cargo run --example webrtc_server` from the repository root, then visit
+[the Live demo](http://127.0.0.1:3000/live.html) in a browser with H.264
+support. The demo uses Instant Connect. The server chooses the model, prompts
+and client permissions. Only run this unauthenticated example on loopback.
+Production applications should authorize each call and limit requests.
+
+1. **Prepare call** creates the `oai-events` data channel, a two-way audio
+   transceiver and a send-only video transceiver. Wait for ICE gathering and
+   send the local SDP to your server. Both devices stay off.
+2. **Start call** applies the saved answer to the same peer and requests
+   microphone access concurrently. Attach the track with `replaceTrack`.
+   Audio stays on during assistant speech and camera changes.
+3. After `session.started`, **Share camera** requests video on a user action.
+   Verify the negotiated video direction is `sendonly` and attach the track
+   with `video.sender.replaceTrack(track)`. Denying video leaves voice usable.
+4. **Stop sharing** calls `replaceTrack(null)` and stops the local camera
+   track. The same sender can accept another camera, screen or canvas track.
+   Send a quiet `session.thinking.append` on changes. Earlier images remain in
+   context and recent frames can still reach a delegation. If using standby,
+   report the current state again on `session.resumed`.
+5. **End call** releases local devices, sends `session.close` and waits for
+   matching `session.closed` usage before releasing the peer.
+
+Include audio and H.264 video in the initial offer for either signaling path.
+An audio-only offer needs a new session to add video. The model samples and
+resizes frames, so short movements and tiny text can be missed. Send video
+through the WebRTC track. There is no `session.video` field or primary WebSocket
+video command. Omit `audio.format` and let WebRTC negotiate the codecs.
+
+### Instant Connect
+
+Use `POST /v1/live/connections` on your server. The 201 response contains
+a connection ticket. Keep its ID and Unix expiry on the server. Return only
+the answer SDP to the originating peer with `Cache-Control: private, no-store`.
+The ticket has no session ID.
+
+```rust,no_run
+use oai_rt_rs::live::{ConnectionRequest, ConnectionRefresh, LiveClient, SessionConfig,
+                      SpeechEagerness, WebRtcTransport};
+# async fn prepare(client: &LiveClient, offer: String, fresh_offer: String) -> oai_rt_rs::live::Result<()> {
+let mut request = ConnectionRequest {
+    transport: WebRtcTransport::WebRtc { sdp: offer },
+    session: Some(SessionConfig {
+        speech_eagerness: Some(SpeechEagerness::Medium),
+        ..SessionConfig::default()
+    }),
+    app: None,
+};
+let mut ticket = client.create_connection(&request).await?;
+// Only refresh an unused ticket nearing expiry. Keep both peers until the reply.
+request.transport = WebRtcTransport::WebRtc { sdp: fresh_offer };
+match client.refresh_connection(&ticket.id, &request).await? {
+    ConnectionRefresh::Refreshed { expires_at } => {
+        ticket.expires_at = expires_at; // 200. Keep the original peer and answer.
+    }
+    ConnectionRefresh::Replaced(new) => {
+        ticket = new; // 201. Use the peer that made fresh_offer.
+    }
+}
+let answer_sdp = ticket.transport.sdp();
+# let _ = answer_sdp;
+# Ok(())
+# }
+```
+
+Refresh with the same project and resend all desired settings. Omitting `app`
+clears the metadata. Omitting `session` selects server startup for a project
+ticket. For a pre-negotiated channel use `WebRtcTransport::Negotiated { sdp,
+dcid }` with the peer's channel ID (0–65534) on both requests.
+
+On user activation, call `setRemoteDescription` with the saved answer. ICE
+checks activate the ticket without another HTTP request. Cancellation before
+activation just closes the peer. With `session: Some(...)`, wait for
+`session.started` and take `session.id` from it. Never send a second start.
+By default the browser can see startup instructions and history. The demo
+prepares a fresh ticket per attempt and keeps no refresh state.
+
+### Private startup over a sideband
+
+Use a project key, subscribe to `live.transport.connected` and prepare with
+`session: None`. Include an opaque, unique attempt reference in `app`. Verify
+the webhook signature over the original bytes, deduplicate deliveries, then
+decode with `Codec::decode_webhook`. For `IncomingWebhookEvent::Connected`,
+match `data.app` against an authorized, pending server-start attempt. Direct
+WebRTC creation and automatic activation can also trigger this event.
+
+Attach using `data.session_id`. If history is available, send
+`WebRtcStartup::Start { session }` once. If history is loading, warm the model
+without `input` (even an empty array), then send only optional `instructions`
+and `input` after `session.warmed`. Finish within the original 30-second
+initialization window. Warming does not reset that deadline.
+
+```rust,no_run
+use oai_rt_rs::live::{Error, LiveClient, LiveConnection, Result, ServerEvent,
+                      SessionConfig, WarmedSessionConfig, WebRtcStartup};
+
+async fn start_private(client: &LiveClient, session_id: &str,
+                       history: WarmedSessionConfig) -> Result<LiveConnection> {
+    let mut connection = client.attach_pending(session_id).await?;
+    let sender = connection.sender();
+    sender.send_startup(WebRtcStartup::Warm {
+        session: SessionConfig::default(),
+    }).await?;
+    while let Some(frame) = connection.next_event().await? {
+        match frame.event {
+            ServerEvent::Warmed { .. } => sender.send_startup(WebRtcStartup::StartWarmed {
+                session: history.clone(),
+            }).await?,
+            ServerEvent::Started { .. } => return Ok(connection),
+            ServerEvent::Error { error, .. } => return Err(Error::Provider(error)),
+            ServerEvent::Closed { .. } => break,
+            _ => {}
+        }
+    }
+    Err(Error::UnconfirmedClose)
+}
+```
+
+Bound the whole operation by the remaining initialization time. In this mode
+only the trusted sideband receives `session.started` and `session.closed`.
+Relay readiness and shutdown to your application without forwarding private
+history. Ordinary sidebands reject startup commands. Use
+`Codec::encode_webrtc_startup` and `Codec::decode_webrtc_startup` for strict
+wire handling outside the driver.
+
+### Direct WebRTC, sideband, forks, and calls
+
+Use `POST /v1/live/sessions` to create the session immediately through the
+trusted Rust backend.
 
 ```rust,no_run
 use oai_rt_rs::live::{CreateRequest, LiveClient, SessionConfig, WebRtcTransport};
@@ -76,10 +208,12 @@ let answer_sdp = created.transport.sdp();
 
 Creation/fork responses are HTTP 201 JSON with **only `session.id`** plus
 `transport: {type: "webrtc", sdp: ...}`. They are not full `SessionSnapshot`s.
-Apply the answer in the media peer; do not send `session.start` again on its
-`oai-events` data channel. Omit `audio.format`: WebRTC negotiates media.
+Apply the answer in the media peer and wait for `session.started`.
 
-Attach early at `/v1/live/sessions/{id}/attach`; there is no historical replay.
+Attach early at `/v1/live/sessions/{id}/attach`. On each attach the server replays
+the preceding three seconds of events, including reflected audio. Deduplicate
+events by `event_id` before taking actions. Reflected audio lacks IDs, so use
+its timing fields and keep your own history for anything older.
 `session.started` on sideband can precede peer/media readiness. Neither it nor a
 context ACK proves audio playback is ready. `SidebandOptions::graceful_close`
 only opts into the WebSocket closing handshake **when the session ends**. Its
@@ -134,7 +268,7 @@ inbound call controls described above. The provider also documents outbound call
 
 ### WebRTC standby
 
-For either Live model, configure a WebRTC call to wait for speech before
+Configure a WebRTC call to wait for speech before
 starting inference. A 10-second idle timeout returns the session to standby
 after 10 seconds without an input or output transcript.
 
@@ -148,7 +282,7 @@ let config = SessionConfig {
 };
 ```
 
-Pass this configuration to `LiveClient::create_webrtc`. Keep the microphone
+Use this configuration at WebRTC startup. Keep the microphone
 track active and listen for `ServerEvent::Resumed` on first wake and after
 each pause. `ServerEvent::Paused` indicates that inference has stopped. Both
 events refer to the same connected session. The timeout accepts whole seconds
@@ -189,6 +323,22 @@ Transcript `delta` strings retain whitespace. Their numeric (possibly fractional
 `start_ms`/`end_ms` describe session-relative half-open intervals. Input and output
 can overlap. There are **no authoritative turn IDs or completed-turn events**.
 Neither transcript boundaries nor audio generation prove that playback completed.
+
+### Barge-in
+
+Live listens while it speaks. Continue sending paced microphone audio and
+draining events during assistant speech, including when a camera is attached.
+Use echo cancellation or headphones to avoid feeding the assistant's own voice
+back into the microphone. Keep local playback buffers short. Give the model
+a direct instruction such as “When interrupted, stop speaking, listen, and
+follow the new request.” The Realtime helpers `auto_barge_in` and `barge_in()`
+remain available on the separate Realtime API. If an interruption cancels
+a request, handle any pending tool work separately in your application.
+
+Set `SessionConfig::speech_eagerness` at startup to adjust how the model
+responds to pauses. `Low` gives the caller more time, `Medium` is the default
+and `High` may reply sooner. This setting does not turn off interruptions.
+See `live_barge_in_smoke` below for a synthetic overlap test.
 
 ### Full-duplex operation and close
 
@@ -296,8 +446,10 @@ for sparse backend updates. `Nullable<T>` represents a required nullable field,
 such as context `delegation_id`. Optional non-nullable fields reject explicit
 JSON null.
 
-Model, original instructions, initial input, audio/voice, storage, frontend
-permissions, and delegation mode are startup-only. `session.update` changes only
+Model, original instructions, initial input, audio/voice, reply timing, storage,
+frontend permissions, safety identifier, delegation mode and the Responses
+audio opt-in are startup-only. `VOICES` lists the 48 built-in voices. Use a
+stable pseudonymous `safety_identifier` of at most 128 characters. `session.update` changes only
 supported `delegation.responses` settings. Omitted settings retain their values.
 `delegation: null` selects client delegation; it cannot reset a running Responses
 session or switch its mode.
@@ -330,12 +482,12 @@ provider limit.
 
 ## Delegation
 
-With `gpt-live-1.1`, describe backend capabilities and handoff conditions in
+With GPT-Live 1.1 and 1.2, describe backend capabilities and handoff conditions in
 `SessionConfig::instructions`. For example, "Delegate order status requests
 to the backend. Wait for the verified pickup status before answering." Put
 the lookup procedure in the backend instructions. Prompts written for
 `gpt-live-1` may use the older `<|SpawnThinking|>` marker. Replace that
-marker with plain-language handoff instructions when moving to 1.1.
+marker with plain-language handoff instructions when upgrading.
 [GPT-Live prompting guide](https://developers.openai.com/api/docs/guides/live-prompting#recommended-prompt-structure)
 
 Client delegation emits `session.delegation.created` with an opaque ID, a numeric
@@ -347,8 +499,8 @@ Use `InstructionsAppend` for trusted steering (which may interrupt),
 `ThinkingAppend` for quiet facts/progress, and `CommentaryAppend` for information
 to say aloud. All require `delegation_id`: use `Nullable(None)` for unsolicited
 context, or a known client delegation ID. A function call ID or Responses
-delegation ID is not a client delegation ID. Sidebands do not replay past
-delegations, so unknown IDs are ultimately validated by the provider.
+delegation ID cannot substitute for a client delegation ID. The sideband
+replay window is short, so unknown IDs are ultimately validated by the provider.
 
 Appended ACKs have optional non-null `client_event_id` and required numeric
 `start_ms`/`end_ms`, possibly equal. They have no delegation ID. These are estimated
@@ -415,8 +567,33 @@ delegation ID; it continues configured backend work, not voice speech.
 
 Application-owned tools still require authorization, argument validation, and
 appropriate user confirmation. The library never executes a tool automatically.
-Images may be sent to a delegated vision-capable backend, not directly to the
-Live audio frontend.
+
+### Delegated video and audio
+
+With GPT-Live 1.2, a vision-capable Responses backend can receive up to eight
+sampled video frames per delegation automatically. These images add input
+tokens and may add latency. Independently, set
+`ResponsesConfig::include_input_audio` to `Some(true)` at startup to share
+up to the last 15 seconds of the caller's latest turn alongside its transcript.
+Use an audio-capable backend such as `gpt-6.3-astra`. Omission defaults to off.
+Only enable this for audio the caller has agreed to share.
+
+In client mode, plan to supply any media your application requires. When the
+provider supplies `Delegation::video_frame_count` and
+`ServerEvent::DelegationVideoDelta`, group chunks by delegation ID and frame
+index. Deduplicate replays and bound pending groups by time, count and bytes.
+Call `decode_video_frame` once you have all chunks for one image. It orders
+fragments, checks metadata and decodes the combined base64 under your size
+limit. It returns compressed JPEG or PNG bytes. Validate image dimensions and
+contents before displaying or forwarding.
+
+```rust,no_run
+use oai_rt_rs::live::{ServerEvent, VideoFrame, decode_video_frame};
+
+fn sampled_image(chunks: &[ServerEvent]) -> oai_rt_rs::live::Result<VideoFrame> {
+    decode_video_frame(chunks, 2 * 1024 * 1024)
+}
+```
 
 ### GPT-Live-1 continuation observations
 
@@ -441,12 +618,14 @@ the provider may roll the internal voice engine above 90% usage while keeping th
 **same public session** and up to 8,192 tokens of history. This is not an
 application task restart.
 
-GPT-Live-1.1 costs $0.05 per active minute and $0.02 per WebRTC standby minute,
-billed by the second. Active time includes silence and backend waits while
-inference runs. Use `usage.active_seconds` and `usage.paused_seconds` when the
-provider supplies the breakdown. With default WebRTC startup, the provider credits
-the initial 15 seconds against the running session's duration. Backend models
-and tools are billed separately. [Model pricing](https://developers.openai.com/api/docs/models/gpt-live-1.1)
+GPT-Live 1.2 costs $0.05 per active minute plus $0.02 per minute of shared
+video. WebRTC standby costs $0.02 per minute. Active time includes silence
+and backend waits while inference runs. Use `usage.active_seconds` and
+`usage.paused_seconds` when supplied. Track video sharing separately.
+Preparing or refreshing a ticket incurs no voice duration charge. Default
+WebRTC startup bills 15 seconds credited against the session's duration.
+For `session.warm` this charge applies at `session.started`. Backend models
+and tools are billed separately. [Model pricing](https://developers.openai.com/api/docs/models/gpt-live-1.2)
 and [WebRTC initialization charges](https://developers.openai.com/api/docs/guides/voice-latency-cost?api=live#webrtc-initialization-charges).
 
 Storage defaults to false, requires project enablement and a non-ZDR project,
@@ -456,11 +635,19 @@ tools. Downloaded content is stereo WAV: input on the left, output on the right.
 
 ## Source contract
 
-GPT-Live-1.1 and WebRTC standby launched on November 19, 2026. The
-model choice, prompting, and standby updates use the November documentation
-and [OpenAPI revision 373f26a](https://github.com/openai/openai-openapi/blob/373f26a9aec3608e3158f2a0d4b8ae49d13162a4/openapi.json).
+The December 18, 2026 release added GPT-Live 1.2 video. The
+[OpenAPI schema](https://github.com/openai/openai-openapi/blob/master/openapi.json)
+checked on December 19 has SHA-256
+`86444d413be5a18dbd7e04c81cd476457c7230189f03fcc546a53328864bc8d7`.
+For ticket creation and refresh, pre-negotiated channels and server warmup,
+follow the WebRTC and server control guides. The schema covers the connected
+webhook and delegation video events but omits the ticket endpoints.
 
 - [Changelog](https://developers.openai.com/api/docs/changelog)
+- [GPT-Live 1.2 model](https://developers.openai.com/api/docs/models/gpt-live-1.2)
+- [Instant Connect](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#use-instant-connect)
+- [Video](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#share-video)
+- [Pre-negotiated channels](https://developers.openai.com/api/docs/guides/realtime-webrtc-warp#connect-to-gpt-live)
 - [GPT-Live-1.1 model](https://developers.openai.com/api/docs/models/gpt-live-1.1)
 - [GPT-Live-1 model](https://developers.openai.com/api/docs/models/gpt-live-1)
 - [Primary WebSocket schema](https://developers.openai.com/api/reference/resources/live/primary-websocket)
@@ -489,7 +676,7 @@ the implementation accepts the documented broader event surface.
 ## Reproducible checks
 
 Deterministic suites are `live_models`, `live_codec`, `live_calls`, `live_fork`,
-`live_http`, `live_responses`, `live_ws`, `live_ws_options`, and
+`live_http`, `live_video`, `live_responses`, `live_ws`, `live_ws_options`, and
 `live_ws_adversarial`, plus `live_ws_http_errors`. They cover wire forms, null/absent distinctions, unknown
 fields, bounds, HTTP failures, complete function items, ordering, backpressure,
 cancellation, malformed-event draining, final usage and credential redaction.
@@ -502,6 +689,8 @@ cancellation, malformed-event draining, final usage and credential redaction.
 | Client delegation | `events`, `ws` | `live_ws`; `live_client_delegation_smoke` |
 | Managed Responses, all shared input alternatives/tools, scoped calls | `responses`, `events` | `live_responses`; `live_responses_smoke` |
 | WebRTC, sideband and frontend permissions | `rest`, `models`, `ws` | `live_http`, `live_ws_options`; real-peer `live_webrtc_smoke` |
+| Instant Connect, startup and H.264 video | `rest`, `sip`, `ws`, `video` | `live_http`, `live_calls`, `live_ws`, `live_video`, `test_live_video_smoke.py`, `live_video_smoke` |
+| Barge-in with concurrent input and output | `ws` | `live_ws`, `live_barge_in_smoke` |
 | Stored content and both fork transports | `rest`, `fork`, `ws` | `live_http`, `live_fork`; `live_storage_smoke`, real-peer `--fork` |
 | SIP controls and incoming webhook bodies | `sip`, `rest`, `codec` | `live_calls`, `live_http`, `live_codec`; carrier live qualification unavailable |
 
@@ -511,23 +700,54 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --all-features
 cargo package --all-features
-python3 -m unittest discover -s scripts -p 'test_live_probe_support.py'
+python3 -B -m unittest discover -s scripts -p 'test_live*.py'
 ```
 
-Live examples are **explicit, billable, bounded** probes requiring a server-side
-`OPENAI_API_KEY`; missing credentials fail rather than silently skipping.
-Use synthetic input only. They never store recording bytes or credentials.
+For the optional offline H.264 loopback test and WebRTC probes install
+`aiortc` and `av` in a Python virtual environment. The other tests use only the
+standard library. Live probes require a server-side `OPENAI_API_KEY` and can
+incur charges. Use synthetic input only. If your network uses a locally trusted
+CA, add `--features reqwest/rustls-tls-native-roots` to the Cargo build or run
+command.
 
 ```bash
 cargo run --example live_smoke
 cargo run --example live_formats_smoke
 cargo run --example live_client_delegation_smoke -- synthetic-pcm16le-24k.raw
 cargo run --example live_responses_smoke
+cargo run --example live_responses_smoke -- --include-input-audio
 cargo run --example live_storage_smoke
 cargo build --example live_webrtc_smoke
 python scripts/live_webrtc_smoke.py --binary target/debug/examples/live_webrtc_smoke
 python scripts/live_webrtc_smoke.py --binary target/debug/examples/live_webrtc_smoke --restrict-browser
 python scripts/live_webrtc_smoke.py --binary target/debug/examples/live_webrtc_smoke --fork
+```
+
+Use `ffmpeg` with the Flite filter for the barge-in probe. It starts
+counting, waits for voiced output and an early number, then sends synthetic
+speech during playback. It checks for concurrent voiced audio at the client,
+both parts of the caller's request, a changed spoken answer, and final usage.
+
+```bash
+ffmpeg -v error -f lavfi \
+  -i "flite=text='Stop. Please stop counting. Instead say only pineapple.':voice=slt" \
+  -af "silenceremove=start_periods=1:start_threshold=-38dB:start_silence=0.01" \
+  -ar 24000 -ac 1 -f s16le stop.raw
+cargo run --example live_barge_in_smoke -- stop.raw
+```
+
+The first two video probes negotiate H.264 and refresh real tickets without
+activation. Add `--dcid 4` to exercise pre-negotiated channels. The last one
+requires outbound WebRTC connectivity and starts a
+billable session. It shares two randomly chosen solid colors, checks the
+spoken captions and sustained output, keeps the audio track sending while
+video is off and requires a matching final usage event.
+
+```bash
+cargo build --example live_video_smoke
+python3 -B scripts/live_video_smoke.py --binary target/debug/examples/live_video_smoke --signaling-only
+python3 -B scripts/live_video_smoke.py --binary target/debug/examples/live_video_smoke --signaling-only --server-start
+python3 -B scripts/live_video_smoke.py --binary target/debug/examples/live_video_smoke
 ```
 
 The managed example's standard workflow uses typed text parts, serial tools,
@@ -560,6 +780,25 @@ Recording probes verify stereo PCM data in memory and a distinct WS fork with a
 real paced-input/context/decoded-voice/caption exchange. The peer harness
 separately exercises HTTP/RTC fork with source-versus-new and created-versus-
 attached identity assertions.
+
+### GPT-Live 1.2 checks
+
+On December 19, 2026 the following probes used the public Live API and
+synthetic inputs.
+
+| Path | Observed result |
+| --- | --- |
+| Primary WebSocket | Three correlated context acknowledgments, voiced audio, expected caption and confirmed close. |
+| Alternate audio formats | 16 kHz PCM and 8 kHz G.711 µ-law and A-law each returned the requested format, voiced audio, expected caption and final usage. |
+| Barge-in | The caller spoke during counting. Live recognized the interruption and answered “pineapple”. The session closed with seven seconds of usage. |
+| Client and managed delegation | Client handoff and managed function continuation completed. A separate managed run confirmed `include_input_audio: true` with synthetic silence. |
+| Instant Connect | Real tickets with and without automatic startup negotiated H.264 and audio. Both standard and pre-negotiated channels worked for signaling. Refresh exercised both 200 and 201 outcomes. |
+| Direct WebRTC | The SDP accepted H.264 and two-way audio. The authenticated sideband confirmed session identity and final usage on cancellation. |
+
+The test network could not establish ICE with the provider. Remote video perception
+and end-to-end Instant Connect activation remain unverified. Separate loopback
+peers exchanged and decoded H.264 and audio for both views. Webhook parsing
+and server warmup were covered with fixtures and a local sideband.
 
 ### GPT-Live-1.1 checks
 

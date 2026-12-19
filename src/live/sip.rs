@@ -1,7 +1,7 @@
-//! SIP call control. Verify webhook signatures and deduplicate decisions in the
-//! application before using these types; deserialization does not authenticate a call.
+//! SIP call control and incoming Live webhooks. Verify signatures and deduplicate
+//! deliveries in the application before accepting a call or starting a session.
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fmt;
 
 use super::{Error, LiveClient, Result, SessionConfig};
@@ -201,9 +201,38 @@ pub enum SipTransportType {
     Sip,
 }
 
+/// WebRTC attachment metadata. Use the session ID for sideband control.
+/// Only start a session if your application prepared it without `session`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedWebRtc {
+    #[serde(rename = "type")]
+    pub transport_type: WebRtcTransportType,
+    pub session_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::models::nonnull"
+    )]
+    pub app: Option<Map<String, Value>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebRtcTransportType {
+    #[serde(rename = "webrtc")]
+    WebRtc,
+}
+
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(tag = "type")]
 pub enum IncomingWebhookEvent {
+    /// Sent on direct WebRTC creation or Instant Connect activation.
+    #[serde(rename = "live.transport.connected")]
+    Connected {
+        id: String,
+        created_at: u64,
+        data: ConnectedWebRtc,
+        object: WebhookObject,
+    },
     #[serde(rename = "live.transport.incoming")]
     Incoming {
         id: String,
@@ -249,6 +278,7 @@ redacted!(
     SipHeader,
     IncomingSip,
     LegacyIncomingSip,
+    ConnectedWebRtc,
     IncomingWebhookEvent,
     IncomingWebhook
 );

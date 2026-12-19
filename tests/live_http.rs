@@ -154,7 +154,7 @@ async fn every_call_control_uses_exact_public_path_body_and_empty_success() {
     }
     assert_eq!(
         serde_json::from_slice::<Value>(&captured[0].body).unwrap(),
-        json!({"session":{"type":"live","model":"gpt-live-1.1"}})
+        json!({"session":{"type":"live","model":"gpt-live-1.2"}})
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&captured[1].body).unwrap(),
@@ -287,7 +287,7 @@ fn json_reply(status: u16, body: Value) -> Reply {
 #[test]
 fn create_representations_require_only_id_in_the_created_session() {
     let request =
-        json!({"session":{"model":"gpt-live-1.1"},"transport":{"type":"webrtc","sdp":"v=0\r\n"}});
+        json!({"session":{"model":"gpt-live-1.2"},"transport":{"type":"webrtc","sdp":"v=0\r\n"}});
     assert_eq!(serde_json::to_value(create_request()).unwrap(), request);
     let response =
         json!({"session":{"id":"live_new"},"transport":{"type":"webrtc","sdp":"answer"}});
@@ -594,5 +594,205 @@ async fn recording_download_streams_bytes_and_enforces_caller_limit() {
         assert_eq!(captured.method, "GET");
         assert_eq!(captured.path, "/v1/live/sessions/live_stored/content");
         assert_eq!(captured.body.len(), 0);
+    }
+}
+
+fn connection_request() -> oai_rt_rs::live::ConnectionRequest {
+    oai_rt_rs::live::ConnectionRequest {
+        transport: WebRtcTransport::WebRtc {
+            sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 99\r\na=rtpmap:99 H264/90000\r\na=sendonly\r\n".into(),
+        },
+        session: Some(SessionConfig::default()),
+        app: Some(serde_json::Map::from_iter([("ref".into(),json!("private-ref"))])),
+    }
+}
+
+#[tokio::test]
+async fn instant_connect_create_refresh_and_replace_follow_status_and_preserve_offer() {
+    use oai_rt_rs::live::ConnectionRefresh;
+    let first = json!({
+        "id": "ticket/one?", "expires_at": 1_800_000_000,
+        "transport": {"type": "webrtc", "sdp": "private-answer"}
+    });
+    let mock = mock(
+        vec![
+            json_reply(201, first.clone()),
+            json_reply(200, json!({"expires_at": 1_800_000_100})),
+            json_reply(
+                200,
+                json!({
+                    "id": "ticket/one?", "expires_at": 1_800_000_200,
+                    "transport": {"type": "webrtc", "sdp": "ignored"}
+                }),
+            ),
+            json_reply(
+                201,
+                json!({
+                    "id": "new", "expires_at": 1_800_000_300,
+                    "transport": {"type": "webrtc", "sdp": "replacement"}
+                }),
+            ),
+        ],
+        4096,
+    )
+    .await;
+    let mut request = connection_request();
+    let ticket = mock.client.create_connection(&request).await.unwrap();
+    assert_eq!(serde_json::to_value(&ticket).unwrap(), first);
+    assert!(!format!("{ticket:?}").contains("private-answer"));
+    assert!(!format!("{request:?}").contains("private-ref"));
+    assert!(!format!("{:?}", request.transport).contains("H264"));
+    let initial = serde_json::to_value(&request).unwrap();
+    request.transport = WebRtcTransport::WebRtc {
+        sdp: "new offer".into(),
+    };
+    for expires_at in [1_800_000_100, 1_800_000_200] {
+        let result = mock
+            .client
+            .refresh_connection(&ticket.id, &request)
+            .await
+            .unwrap();
+        assert_eq!(result, ConnectionRefresh::Refreshed { expires_at });
+    }
+    request.transport = WebRtcTransport::Negotiated {
+        sdp: "third offer".into(),
+        dcid: 4,
+    };
+    request.session = None;
+    request.app = None;
+    let result = mock
+        .client
+        .refresh_connection(&ticket.id, &request)
+        .await
+        .unwrap();
+    let ConnectionRefresh::Replaced(replacement) = result else {
+        panic!("replacement required")
+    };
+    assert_eq!(replacement.id, "new");
+    assert_eq!(replacement.transport.sdp(), "replacement");
+    assert_eq!(ticket.transport.sdp(), "private-answer");
+    let captured = mock.data.captured.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    for (i, request) in captured.iter().enumerate() {
+        assert_eq!(request.method, "POST");
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if i == 0 {
+            assert_eq!(request.path, "/v1/live/connections");
+            assert_eq!(body, initial);
+        } else {
+            assert_eq!(request.path, "/v1/live/connections/ticket%2Fone%3F");
+            if i == 3 {
+                assert_eq!(
+                    body,
+                    json!({"transport":{"type":"webrtc","dcid":4,"sdp":"third offer"}})
+                );
+            } else {
+                assert_eq!(body["transport"]["sdp"], "new offer");
+                assert_eq!(body["app"]["ref"], "private-ref");
+                assert_eq!(body["session"]["model"], "gpt-live-1.2");
+            }
+        }
+    }
+    drop(captured);
+}
+
+#[tokio::test]
+async fn instant_connect_validates_before_post_and_redacts_provider_failures() {
+    let mock = mock(
+        vec![
+            json_reply(200, json!({"expires_at":123})),
+            json_reply(
+                201,
+                json!({"id":"","expires_at":123,"transport":{"type":"webrtc","sdp":"answer"}}),
+            ),
+            json_reply(
+                201,
+                json!({"id":"ticket","expires_at":123,"transport":{"type":"webrtc","sdp":""}}),
+            ),
+            json_reply(200, json!({"id":"other","expires_at":123})),
+            json_reply(201, json!({"expires_at":123})),
+            json_reply(200, json!({"expires_at":null})),
+            json_reply(403, json!({"error":{"message":"private-ref"}})),
+        ],
+        4096,
+    )
+    .await;
+    let mut request = connection_request();
+    for invalid_id in ["", ".", ".."] {
+        assert!(
+            mock.client
+                .refresh_connection(invalid_id, &request)
+                .await
+                .is_err()
+        );
+    }
+    request.session.as_mut().unwrap().audio = Some(AudioConfig {
+        format: Some(AudioFormat::default()),
+        output: None,
+    });
+    assert!(mock.client.create_connection(&request).await.is_err());
+    request.session = None;
+    request.transport = WebRtcTransport::WebRtc { sdp: " ".into() };
+    assert!(mock.client.create_connection(&request).await.is_err());
+    request.transport = WebRtcTransport::Negotiated {
+        sdp: "valid".into(),
+        dcid: u16::MAX,
+    };
+    assert!(mock.client.create_connection(&request).await.is_err());
+    assert!(mock.data.captured.lock().unwrap().is_empty());
+
+    let request = connection_request();
+    for _ in 0..3 {
+        assert!(mock.client.create_connection(&request).await.is_err());
+    }
+    for _ in 0..3 {
+        assert!(
+            mock.client
+                .refresh_connection("ticket", &request)
+                .await
+                .is_err()
+        );
+    }
+    let error = mock
+        .client
+        .refresh_connection("ticket", &request)
+        .await
+        .unwrap_err();
+    assert!(!format!("{error} {error:?}").contains("private-ref"));
+    assert!(
+        matches!(error,Error::Http{status:403,body,..} if String::from_utf8_lossy(&body).contains("private-ref"))
+    );
+    assert_eq!(mock.data.captured.lock().unwrap().len(), 7);
+}
+
+#[test]
+fn standard_and_pre_negotiated_transport_and_ticket_fields_are_strict() {
+    use oai_rt_rs::live::ConnectionRequest;
+    let wire = json!({"transport":{"type":"webrtc","sdp":"offer"}});
+    let request: ConnectionRequest = decode_request(&wire.to_string()).unwrap();
+    request.validate().unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    for dcid in [0, 4, 65534] {
+        let mut v = wire.clone();
+        v["transport"]["dcid"] = json!(dcid);
+        let request: ConnectionRequest = decode_request(&v.to_string()).unwrap();
+        request.validate().unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), v);
+    }
+    for bad in [Value::Null, json!(65535), json!(-1), json!(1.5), json!("4")] {
+        let mut v = wire.clone();
+        v["transport"]["dcid"] = bad;
+        assert!(decode_request::<ConnectionRequest>(&v.to_string()).is_err());
+    }
+    for (field, bad) in [
+        ("app", json!([])),
+        ("app", Value::Null),
+        ("session", Value::Null),
+        ("session", json!({})),
+        ("model", json!("gpt-live-1.2")),
+    ] {
+        let mut v = wire.clone();
+        v[field] = bad;
+        assert!(decode_request::<ConnectionRequest>(&v.to_string()).is_err());
     }
 }

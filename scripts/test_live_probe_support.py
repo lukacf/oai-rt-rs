@@ -114,6 +114,23 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             events.check()
 
+    def test_video_events_require_identity_and_valid_session_snapshots(self):
+        started = dict(type="session.started", event_id="e",
+                       session=dict(id="s", model="gpt-live-1.2", expires_at=1, status="active"))
+        events = PeerEvents(False)
+        self.assertEqual(events.observe(json.dumps(started)), started)
+        events.check()
+        for invalid in (dict(started, session=None),
+                        dict(started, session=dict(started["session"], id="")),
+                        dict(started, session=dict(started["session"], status="inactive")),
+                        dict(started, event_id=None), dict(type="session.instructions.appended"),
+                        dict(started, type="session.closed", usage=dict(seconds=-1),
+                             reason="close_requested")):
+            events = PeerEvents(False)
+            self.assertIsNone(events.observe(json.dumps(invalid)))
+            with self.assertRaises(RuntimeError):
+                events.check()
+
     def test_safe_final_usage_report_never_relays_unrelated_content(self):
         report = final_usage_report(b'private text\n{"final_usage_confirmed":true,"final_seconds":2,"sdp":"private"}')
         self.assertEqual(report, {"rust_final_usage_confirmed": True, "final_seconds": 2})

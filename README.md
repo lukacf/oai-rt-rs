@@ -1,7 +1,7 @@
 # Rust OpenAI Realtime and Live SDK
 
-Use `oai_rt_rs::live::LiveClient` for full-duplex GPT-Live-1.1 conversations
-with delegated backend work. Use `oai_rt_rs::Realtime` for turn-based voice
+Use `oai_rt_rs::live::LiveClient` for full-duplex GPT-Live 1.2 conversations
+with optional WebRTC video and delegated backend work. Use `oai_rt_rs::Realtime` for turn-based voice
 agents, streaming translation, or transcription. [Public Live guide](docs/live.md)
 and [OpenAI Realtime guide](https://developers.openai.com/api/docs/guides/realtime).
 
@@ -24,35 +24,57 @@ and [OpenAI Realtime guide](https://developers.openai.com/api/docs/guides/realti
 - Client-side validation for GA constraints (PCM 24kHz, output modalities, 15MB audio chunks).
 - Feature-gated mechanical support for the private, pre-release GPT Live protocol.
 - Public GPT-Live types, strict codecs, bounded full-duplex WebSockets, and explicit final usage.
+- Live WebRTC Instant Connect, H.264 camera sharing, and trusted server startup.
 
 ## Public GPT-Live
 
+Version 0.7.0 defaults to `gpt-live-1.2` for new WebSocket, WebRTC and inbound
+SIP sessions. Forks inherit the source model. To keep earlier behavior, set
+`model` to `live::GPT_LIVE_1_1.into()` or `live::GPT_LIVE_1.into()`.
+
 ```toml
 [dependencies]
-oai-rt-rs = "0.6.0"
+oai-rt-rs = "0.7.0"
 ```
 
-In 0.6.0, `live::SessionConfig::default()` selects `gpt-live-1.1` for new
-WebSocket, WebRTC and inbound SIP sessions. Forks inherit the source session's
-model. Existing applications can explicitly select `live::GPT_LIVE_1`.
-OpenAI supports both Live models. [GPT-Live model release](https://developers.openai.com/api/docs/changelog)
+To depend on the tagged source directly, use
+`oai-rt-rs = { git = "https://github.com/lukacf/oai-rt-rs", tag = "v0.7.0" }`.
 
 ```rust,no_run
-use oai_rt_rs::live::{Field, LiveClient, LiveConnection, Result, SessionConfig};
+use oai_rt_rs::live::{Field, LiveClient, LiveConnection, Result, SessionConfig, SpeechEagerness};
 
 async fn open_order_session(key: &str) -> Result<LiveConnection> {
     let client = LiveClient::new(key)?;
     client.connect(SessionConfig {
         instructions: Field::Value(
-            "Delegate to the backend when the caller asks for order status.".into(),
+            "Stop speaking when interrupted. Delegate order status requests to the backend.".into(),
         ),
+        speech_eagerness: Some(SpeechEagerness::Low),
         ..SessionConfig::default()
     }).await
 }
 ```
 
-The [public Live guide](docs/live.md) covers WebRTC standby, client and
-Responses delegation, final usage, and runnable voice probes.
+To try voice and video, set `OPENAI_API_KEY` in the server environment and run
+`cargo run --example webrtc_server`. Open [the Live demo](http://127.0.0.1:3000/live.html).
+**Prepare call** exchanges SDP with both devices off. **Start call** activates
+the saved answer and requests the microphone. **Share camera** and **Stop
+sharing** leave the microphone connected so you can interrupt at any time.
+Starting a session uses billable API time.
+
+The [public Live guide](docs/live.md) covers ticket refresh, server startup,
+video, delegation and reproducible live probes.
+
+### Upgrading from 0.6.0
+
+- Use `..SessionConfig::default()` or supply `speech_eagerness: None` and
+  `safety_identifier: Field::Absent`. Explicit `SessionSnapshot` literals
+  also need these fields.
+- Add `include_input_audio: None` to `ResponsesConfig` and
+  `video_frame_count: None` to `Delegation` literals to preserve omissions.
+- Update exhaustive matches for `ServerEvent::Warmed`,
+  `ServerEvent::DelegationVideoDelta`, `IncomingWebhookEvent::Connected`
+  and `WebRtcTransport::Negotiated`. Existing `WebRtc { sdp }` offers still work.
 
 ## Migrating older Realtime voice models
 
@@ -101,7 +123,7 @@ Enable the private GPT Live protocol surface explicitly:
 
 ```toml
 [dependencies]
-oai-rt-rs = { version = "0.6.0", features = ["experimental-gpt-live"] }
+oai-rt-rs = { version = "0.7.0", features = ["experimental-gpt-live"] }
 ```
 
 This feature is intentionally separate from the GA Realtime API. It provides
@@ -170,6 +192,14 @@ async fn main() -> oai_rt_rs::Result<()> {
 ```
 
 ## Barge-in
+
+**Live** keeps listening during assistant speech. Keep sending microphone
+audio and let the model handle interruptions. Set an interruption policy in
+the instructions. Reply timing controls how long the model waits on pauses.
+See the [Live barge-in test](docs/live.md#barge-in).
+
+**Realtime** supports `.auto_barge_in(true)` on the voice builder and manual
+interruption on an active session.
 
 ```rust
 # async fn demo(session: &oai_rt_rs::RealtimeSession) -> oai_rt_rs::Result<()> {
@@ -406,7 +436,8 @@ OPENAI_API_KEY=... cargo run --example webrtc_server
   expected by the Realtime API while printing source and translated transcript
   deltas live.
 - `webrtc_server` serves browser WebRTC mini-apps at `http://127.0.0.1:3000/`.
-  It mints ephemeral voice and translation sessions on the server, keeps your
+  The Live demo uses Instant Connect at `/live.html`. The Realtime demos use
+  ephemeral voice and translation sessions. The server keeps your
   standard API key out of the browser, and propagates `OPENAI_SAFETY_IDENTIFIER`
   when set. The chat page includes local `sum` tool calling and a server-side
   `web_search` bridge that calls the Responses API hosted web search tool,

@@ -87,16 +87,19 @@ fn named_tool_choices_follow_identifier_patterns_and_payload_debug_is_redacted()
 fn startup_representation_is_separate_from_realtime_and_private_live() {
     assert_eq!(
         serde_json::to_value(SessionConfig::default()).unwrap(),
-        json!({"model":"gpt-live-1.1"})
+        json!({"model":"gpt-live-1.2"})
     );
-    let pinned = SessionConfig {
-        model: GPT_LIVE_1.into(),
-        ..SessionConfig::default()
-    };
-    assert_eq!(
-        serde_json::to_value(pinned).unwrap(),
-        json!({"model":"gpt-live-1"})
-    );
+    assert_eq!(SessionConfig::default().model, GPT_LIVE_1_2);
+    for (model, expected) in [(GPT_LIVE_1, "gpt-live-1"), (GPT_LIVE_1_1, "gpt-live-1.1")] {
+        let pinned = SessionConfig {
+            model: model.into(),
+            ..SessionConfig::default()
+        };
+        assert_eq!(
+            serde_json::to_value(pinned).unwrap(),
+            json!({"model":expected})
+        );
+    }
     let full = json!({
         "model":"gpt-live-1",
         "audio":{"format":{"type":"audio/pcm","rate":16000},"output":{"voice":{"id":"authorized"}}},
@@ -184,7 +187,7 @@ fn standby_fields_preserve_omission_and_validate_bounds() {
 
 #[test]
 fn optional_nonnullable_fields_reject_null() {
-    for field in ["audio", "client", "input", "store"] {
+    for field in ["audio", "client", "input", "store", "speech_eagerness"] {
         let mut v = json!({"model":"gpt-live-1"});
         v[field] = Value::Null;
         assert!(
@@ -204,7 +207,12 @@ fn optional_nonnullable_fields_reject_null() {
 
 #[test]
 fn all_voices_audio_formats_and_backend_options_are_representable() {
-    assert_eq!(VOICES.len(), 38);
+    assert_eq!(VOICES.len(), 48);
+    for name in [
+        "aabha", "bailin", "lino", "nader", "orkun", "sandeul", "senda", "tanyang", "yaz", "yomna",
+    ] {
+        assert!(VOICES.contains(&name));
+    }
     for voice in VOICES {
         let v: Voice = serde_json::from_value(json!(voice)).unwrap();
         assert_eq!(serde_json::to_value(v).unwrap(), json!(voice));
@@ -236,4 +244,131 @@ fn all_voices_audio_formats_and_backend_options_are_representable() {
         serde_json::from_value::<Tool>(json!({"type":"mcp","server_url":"https://example.com"}))
             .is_err()
     );
+}
+
+#[test]
+fn reply_timing_round_trips_at_startup_only_across_transports() {
+    let codec = Codec::default();
+    for (wire, expected) in [
+        ("low", SpeechEagerness::Low),
+        ("medium", SpeechEagerness::Medium),
+        ("high", SpeechEagerness::High),
+    ] {
+        let session = json!({"model":GPT_LIVE_1_2,"speech_eagerness":wire});
+        let config: SessionConfig = decode_request(&session.to_string()).unwrap();
+        assert_eq!(config.speech_eagerness, Some(expected));
+        let event = json!({"type":"session.start","session":session});
+        let start = codec.decode_client(&event.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(start).unwrap(), event);
+        let sip = AcceptRequest {
+            session: SipAcceptSession::new(config.clone()),
+        };
+        sip.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&sip).unwrap()["session"]["speech_eagerness"],
+            wire
+        );
+        let webrtc = CreateRequest {
+            session: config,
+            transport: WebRtcTransport::WebRtc {
+                sdp: "offer".into(),
+            },
+        };
+        webrtc.validate().unwrap();
+        assert_eq!(serde_json::to_value(webrtc).unwrap()["session"], session);
+        for kind in ["session.started", "session.updated", "session.closed"] {
+            let frame = codec.decode_server(&json!({
+                "type":kind,"event_id":"e","reason":"close_requested","usage":{"seconds":1},
+                "session":{"id":"s","model":GPT_LIVE_1_2,"expires_at":1,"status":"active","speech_eagerness":wire}
+            }).to_string()).unwrap();
+            let (ServerEvent::Started { session, .. }
+            | ServerEvent::Updated { session, .. }
+            | ServerEvent::Closed { session, .. }) = frame.event
+            else {
+                panic!("expected snapshot")
+            };
+            assert_eq!(session.speech_eagerness, Some(expected));
+        }
+    }
+    for value in [json!("auto"), json!(1), Value::Null] {
+        let session = json!({"model":GPT_LIVE_1_2,"speech_eagerness":value});
+        assert!(decode_request::<SessionConfig>(&session.to_string()).is_err());
+    }
+    assert!(
+        codec
+            .decode_client(r#"{"type":"session.update","session":{"speech_eagerness":"low"}}"#)
+            .is_err()
+    );
+    assert!(
+        codec
+            .decode_fork_start(r#"{"type":"session.start","session":{"speech_eagerness":"low"}}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn caller_audio_opt_in_is_only_for_responses_at_creation() {
+    let codec = Codec::default();
+    for enabled in [true, false] {
+        let responses = json!({"model":"gpt-6.3-astra","include_input_audio":enabled});
+        let config: ResponsesConfig = decode_request(&responses.to_string()).unwrap();
+        assert_eq!(config.include_input_audio, Some(enabled));
+        assert_eq!(serde_json::to_value(&config).unwrap(), responses);
+        let delegation = json!({"type":"responses","responses":responses});
+        let start = json!({"type":"session.start","session":{"model":GPT_LIVE_1_2,"delegation":delegation}});
+        let event = codec.decode_client(&start.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), start);
+        let update = json!({"type":"session.update","session":{"delegation":delegation}});
+        assert!(codec.decode_client(&update.to_string()).is_err());
+        assert!(
+            codec
+                .decode_fork_start(
+                    &json!({"type":"session.start","session":{"delegation":delegation}})
+                        .to_string()
+                )
+                .is_err()
+        );
+    }
+    for bad in [Value::Null, json!("true"), json!(1)] {
+        assert!(
+            decode_request::<ResponsesConfig>(
+                &json!({"model":"backend","include_input_audio":bad}).to_string()
+            )
+            .is_err()
+        );
+    }
+    let input = r#"{"type":"session.start","session":{"model":"gpt-live-1.2","delegation":{"type":"client","include_input_audio":true}}}"#;
+    assert!(codec.decode_client(input).is_err());
+}
+
+#[test]
+fn safety_identifier_is_nullable_bounded_and_redacted() {
+    let codec = Codec::default();
+    for value in [
+        Value::Null,
+        json!("safe".repeat(32)),
+        json!("ä".repeat(128)),
+    ] {
+        let session = json!({"model":GPT_LIVE_1_2,"safety_identifier":value});
+        let wire = json!({"type":"session.start","session":session});
+        let event = codec.decode_client(&wire.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+        assert!(!format!("{event:?}").contains("safe"));
+        let frame = codec.decode_server(&json!({
+            "type":"session.started","event_id":"e",
+            "session":{"id":"s","model":GPT_LIVE_1_2,"expires_at":1,"status":"active","safety_identifier":value}
+        }).to_string()).unwrap();
+        let ServerEvent::Started { session, .. } = frame.event else {
+            panic!("expected startup")
+        };
+        assert_eq!(
+            serde_json::to_value(&session).unwrap()["safety_identifier"],
+            value
+        );
+        assert!(!format!("{session:?}").contains("safe"));
+    }
+    for value in [json!("a".repeat(129)), json!(123)] {
+        let wire = json!({"type":"session.start","session":{"model":GPT_LIVE_1_2,"safety_identifier":value}});
+        assert!(codec.decode_client(&wire.to_string()).is_err());
+    }
 }
